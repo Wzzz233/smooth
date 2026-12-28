@@ -602,8 +602,6 @@ impl State {
         let shot = self.shot.map(|s| s.until).filter(|t| *t > now);
         if self.volume_until.is_some_and(|t| t > now) {
             Pill::Volume
-        } else if self.ime_until.is_some_and(|t| t > now) && self.ime.is_some() {
-            Pill::Ime
         } else if shot.is_some() && shot > toast {
             // Of these two whichever came last.
             Pill::Shot
@@ -611,6 +609,8 @@ impl State {
             Pill::Toast
         } else if self.code.as_ref().is_some_and(|c| c.until > now) {
             Pill::Code
+        } else if self.ime_until.is_some_and(|t| t > now) && self.ime.is_some() {
+            Pill::Ime
         } else if self.timer.is_some() {
             Pill::Timer
         } else if self.track.as_ref().is_some_and(|t| t.playing) {
@@ -719,5 +719,25 @@ mod tests {
         st.now = d.at(23 * 60 + 30);
         st.own = vec![own("Birthday", d.add(1).at(0))];
         assert_eq!(st.next_event(), None);
+    }
+    #[test]
+    fn ime_pill_does_not_obscure_alerts() {
+        let mut st = State::new(Config::default(), os::util::SystemLook { dark: true, transparency: true, animations: true, h24: true, language: "en", accent: None });
+        let soon = Instant::now() + std::time::Duration::from_secs(5);
+        st.ime = Some(os::ime::ImeState { lang_id: 0x0804, open: true, conversion: 1, caps: false });
+        st.ime_until = Some(soon);
+        assert_eq!(st.pill(), Pill::Ime);
+        st.code = Some(Code { digits: "123456".into(), from: "Auth".into(), copied: false, until: soon });
+        assert_eq!(st.pill(), Pill::Code);
+        st.toast = Some(Toast {
+            note: os::notify::Note { id: 1, app: "App".into(), aumid: String::new(), title: "Hi".into(), body: "Msg".into(), at: 0, face: None, link: None },
+            until: soon,
+            to: To::Sender,
+        });
+        assert_eq!(st.pill(), Pill::Toast);
+        st.shot = Some(Shot { id: 1, until: soon + std::time::Duration::from_secs(1), away: false });
+        assert_eq!(st.pill(), Pill::Shot);
+        st.volume_until = Some(soon);
+        assert_eq!(st.pill(), Pill::Volume);
     }
 }

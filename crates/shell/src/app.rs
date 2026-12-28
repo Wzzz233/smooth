@@ -346,6 +346,7 @@ impl App {
         // Everything else arrives while the bar is already there.
         wins::watch(a.link.post(Msg::Windows));
         os::privacy::watch(a.link.post(Msg::InUse));
+        os::ime::sync_caps();
         os::ime::watch(a.link.post(Msg::Ime));
         os::apps::watch(a.link.post(|()| Msg::AppsChanged));
         a.refresh_apps();
@@ -990,6 +991,7 @@ impl App {
             Msg::Windows(wins::Change::List) => self.after(Tick::Windows, 40),
             Msg::Windows(wins::Change::Foreground) => {
                 self.tray_foreground(false);
+                os::ime::check();
                 if self.game {
                     self.after(Tick::Windows, 40);
                 }

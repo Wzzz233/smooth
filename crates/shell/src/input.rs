@@ -455,7 +455,7 @@ impl App {
                                 let Some(icon) = self.st.tray.get(*i) else { return };
                                 let pid = smooth_platform::tray::owner_pid(icon);
                                 let end = (pid != 0 && !wins::is_shell(pid)).then_some(pid);
-                                Act::Open(What::Menu(Menu::Tray(end, icon.pin_key.clone())))
+                                Act::Open(What::Menu(Menu::Tray(end, icon.effective_pin_key(&self.st.cfg.bar.tray_pins).to_owned())))
                             }
                             _ => spot.alt,
                         };

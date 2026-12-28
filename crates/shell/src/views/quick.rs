@@ -369,7 +369,7 @@ pub fn body(ui: &mut Ui, q: Quick) {
         Quick::Tray => {
             for i in tray(st) {
                 let r = a.cut_top(46.0).inset(0.0, 2.0);
-                let key = st.tray[i].pin_key.clone();
+                let key = st.tray[i].effective_pin_key(&st.cfg.bar.tray_pins).to_owned();
                 let label = tray_label(st, i);
                 let on = st.cfg.bar.tray_pins.contains(&key);
                 ui.p.fill(r, 13.0, c.card);

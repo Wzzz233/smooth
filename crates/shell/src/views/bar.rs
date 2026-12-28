@@ -128,7 +128,21 @@ fn whole(st: &State, i: Island) -> Option<(String, Act)> {
             },
             Pill::Shot => (tr("Screenshot").into(), Act::Open(What::Shot)),
             Pill::Code => (format!("{}: {}", tr("Copy"), st.code.as_ref()?.digits), Act::CopyCode),
-            Pill::Ime => (st.ime.map(|i| format!("{} · {}", i.label(), i.badge())).unwrap_or_default(), Act::Toggle(What::Home)),
+            Pill::Ime => (
+                st.ime
+                    .map(|i| {
+                        let mut parts = vec![i.label(), i.badge()];
+                        if i.fullshape() {
+                            parts.push(tr("Full"));
+                        }
+                        if i.caps {
+                            parts.push("CAPS");
+                        }
+                        parts.join(" · ")
+                    })
+                    .unwrap_or_default(),
+                Act::Toggle(What::Home),
+            ),
             Pill::Media => (st.track.as_ref().map(|t| format!("{} – {}", t.title, t.artist))?, Act::Toggle(What::Home)),
             _ => (tr("Home").to_string(), Act::Toggle(What::Home)),
         }),
@@ -237,7 +251,7 @@ pub fn battery_glyph(b: &smooth_platform::power::Battery) -> char {
 }
 
 fn pinned_tray(st: &State) -> impl Iterator<Item = usize> + '_ {
-    st.cfg.bar.tray_pins.iter().filter_map(|key| st.tray.iter().position(|t| t.available() && t.pin_key == *key))
+    st.cfg.bar.tray_pins.iter().filter_map(|key| st.tray.iter().position(|t| t.available() && t.matches_pin(key)))
 }
 
 fn tray(f: &mut Flow, st: &State, ctx: Ctx) {
@@ -736,7 +750,7 @@ fn pill(f: &mut Flow, st: &State) {
             f.text(ime.label(), 13.0, 600, c.text);
             if ime.fullshape() {
                 f.gap(8.0);
-                f.text("全", 11.5, 600, c.dim);
+                f.text(tr("Full"), 11.5, 600, c.dim);
             }
             if ime.caps {
                 f.gap(8.0);
