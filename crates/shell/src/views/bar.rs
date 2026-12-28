@@ -128,6 +128,7 @@ fn whole(st: &State, i: Island) -> Option<(String, Act)> {
             },
             Pill::Shot => (tr("Screenshot").into(), Act::Open(What::Shot)),
             Pill::Code => (format!("{}: {}", tr("Copy"), st.code.as_ref()?.digits), Act::CopyCode),
+            Pill::Ime => (st.ime.map(|i| format!("{} · {}", i.label(), i.badge())).unwrap_or_default(), Act::Toggle(What::Home)),
             Pill::Media => (st.track.as_ref().map(|t| format!("{} – {}", t.title, t.artist))?, Act::Toggle(What::Home)),
             _ => (tr("Home").to_string(), Act::Toggle(What::Home)),
         }),
@@ -716,6 +717,36 @@ fn pill(f: &mut Flow, st: &State) {
             });
             f.gap(12.0);
             f.sized(&percent(v), "100%", 13.0, 600, c.text);
+            f.gap(16.0);
+        }
+        Pill::Ime => {
+            let Some(ime) = st.ime else { return };
+            let native = ime.native_active();
+            let badge = ime.badge();
+            let badge_w = f.sh.measure(badge, 13.0, 700, None).0.ceil().max(18.0) + 12.0;
+            f.gap(12.0);
+            f.add(badge_w, |ui, r| {
+                let pill_r = r.center(badge_w, 26.0);
+                let (bg, fg) = if native { (c.accent.alpha(0.22), c.accent) } else { (c.card, c.text) };
+                ui.p.fill(pill_r, 8.0, bg);
+                ui.p.stroke(pill_r, 8.0, 1.0, if native { c.accent.alpha(0.35) } else { c.line });
+                ui.center(badge, pill_r, 13.0, 700, fg);
+            });
+            f.gap(10.0);
+            f.text(ime.label(), 13.0, 600, c.text);
+            if ime.fullshape() {
+                f.gap(8.0);
+                f.text("全", 11.5, 600, c.dim);
+            }
+            if ime.caps {
+                f.gap(8.0);
+                let cw = f.sh.measure("CAPS", 11.0, 700, None).0.ceil() + 10.0;
+                f.add(cw, |ui, r| {
+                    let cr = r.center(cw, 20.0);
+                    ui.p.fill(cr, 6.0, c.warn.alpha(0.20));
+                    ui.center("CAPS", cr, 11.0, 700, c.warn);
+                });
+            }
             f.gap(16.0);
         }
         Pill::Next(start, title) => {
