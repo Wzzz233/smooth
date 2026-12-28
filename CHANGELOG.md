@@ -3,6 +3,26 @@
 What is under a version here becomes the text of its release, and what the program shows before it updates. So it is written for
 those who use Smooth: what they will notice, in plain words.
 
+## 0.6.1
+
+### New
+
+- The pill briefly shows the active input method and CapsLock state when you switch them.
+
+### Better
+
+- Input method and CapsLock checks are event-driven instead of polling, and skip cross-process queries for non-CJK layouts.
+- Failed or blocked input method queries keep the previous state instead of flashing a wrong indicator.
+- The input method indicator sits below volume, screenshots, notifications and login codes so it never covers them, and localizes its
+  full-width marker across all 16 languages.
+- Seeding existing notification-area icons from Explorer runs once off the tray thread on startup, taskbar restart, or an unknown icon
+  request, with no periodic scanning.
+
+### Fixed
+
+- Seeded tray icons keep their pinned state when they later bind a GUID, handle `NIM_SETVERSION` and `NIM_DELETE`, fill missing icon or
+  tooltip details, and stay visible when shown in either Explorer toolbar.
+
 ## 0.6.0
 
 ### New
