@@ -151,7 +151,10 @@ const SETVERSION: u32 = 4;
 fn apply(list: &mut Vec<Icon>, r: &Request, image: impl Fn(isize) -> Option<Pixels>, removed: impl FnOnce(Icon)) -> Option<bool> {
     let by_guid = r.flags & NIF_GUID.0 != 0 && r.guid != 0;
     let guid = if by_guid { r.guid } else { 0 };
-    let at = list.iter().position(|i| i.matches(guid, r.hwnd, r.uid));
+    let at = list
+        .iter()
+        .position(|i| i.matches(guid, r.hwnd, r.uid))
+        .or_else(|| (by_guid && r.hwnd != 0).then(|| list.iter().position(|i| i.guid == 0 && i.hwnd == r.hwnd && i.uid == r.uid)).flatten());
     match r.what {
         DELETE => at.map(|i| {
             removed(list.remove(i));
@@ -171,6 +174,10 @@ fn apply(list: &mut Vec<Icon>, r: &Request, image: impl Fn(isize) -> Option<Pixe
             });
             let before = list[i].clone();
             let o = &mut list[i];
+            if by_guid && o.guid == 0 {
+                o.guid = guid;
+                o.pin_key = pin_key(r, true);
+            }
             // A program that names its icon by GUID may leave its window out of later requests.
             // Keep the one we know, or the icon is taken for dead and removed.
             if r.hwnd != 0 {
@@ -402,6 +409,190 @@ unsafe fn lend_tasks(h: HWND) -> isize {
 
 const RAISE: usize = 1;
 
+/// Seed icons that already live in Explorer's notification-area toolbars (main + overflow)
+/// so programs that never answer `TaskbarCreated` or only send `NIM_MODIFY` still appear.
+#[repr(C)]
+#[derive(Clone, Copy)]
+struct TbButton64 {
+    i_bitmap: i32,
+    id_command: i32,
+    fs_state: u8,
+    fs_style: u8,
+    reserved: [u8; 6],
+    dw_data: usize,
+    i_string: isize,
+}
+
+#[repr(C)]
+#[derive(Clone, Copy)]
+struct ExplorerTrayData {
+    hwnd: usize,
+    uid: u32,
+    callback: u32,
+    reserved0: u32,
+    reserved1: u32,
+    hicon: usize,
+}
+
+const TB_GETBUTTON_MSG: u32 = 0x0417;
+const TB_BUTTONCOUNT_MSG: u32 = 0x0418;
+const TBSTATE_HIDDEN_FLAG: u8 = 0x08;
+
+fn read_explorer_toolbar(tb: HWND) -> Vec<Icon> {
+    use windows::Win32::System::Diagnostics::Debug::ReadProcessMemory;
+    use windows::Win32::System::Memory::{VirtualAllocEx, VirtualFreeEx, MEM_COMMIT, MEM_RELEASE, MEM_RESERVE, PAGE_READWRITE};
+    use windows::Win32::System::Threading::{OpenProcess, PROCESS_VM_OPERATION, PROCESS_VM_READ};
+
+    let mut out = vec![];
+    unsafe {
+        let mut count_raw = 0usize;
+        if SendMessageTimeoutW(tb, TB_BUTTONCOUNT_MSG, WPARAM(0), LPARAM(0), SMTO_ABORTIFHUNG, 1000, Some(&mut count_raw)).0 == 0 {
+            return out;
+        }
+        let count = count_raw.min(256);
+        if count == 0 {
+            return out;
+        }
+        let mut pid = 0u32;
+        GetWindowThreadProcessId(tb, Some(&mut pid));
+        if pid == 0 {
+            return out;
+        }
+        let Ok(proc_h) = OpenProcess(PROCESS_VM_READ | PROCESS_VM_OPERATION, false, pid) else {
+            return out;
+        };
+        let remote = VirtualAllocEx(proc_h, None, 4096, MEM_COMMIT | MEM_RESERVE, PAGE_READWRITE);
+        if remote.is_null() {
+            let _ = CloseHandle(proc_h);
+            return out;
+        }
+
+        for idx in 0..count {
+            let mut res = 0usize;
+            if SendMessageTimeoutW(tb, TB_GETBUTTON_MSG, WPARAM(idx), LPARAM(remote as isize), SMTO_ABORTIFHUNG, 500, Some(&mut res)).0 == 0 || res == 0 {
+                continue;
+            }
+            let mut btn = std::mem::MaybeUninit::<TbButton64>::zeroed();
+            let mut read = 0usize;
+            if ReadProcessMemory(proc_h, remote, btn.as_mut_ptr() as *mut c_void, size_of::<TbButton64>(), Some(&mut read)).is_err() || read < size_of::<TbButton64>() {
+                continue;
+            }
+            let btn = btn.assume_init();
+            if btn.dw_data == 0 {
+                continue;
+            }
+            let mut td = std::mem::MaybeUninit::<ExplorerTrayData>::zeroed();
+            if ReadProcessMemory(proc_h, btn.dw_data as *const c_void, td.as_mut_ptr() as *mut c_void, size_of::<ExplorerTrayData>(), Some(&mut read)).is_err()
+                || read < size_of::<ExplorerTrayData>()
+            {
+                continue;
+            }
+            let td = td.assume_init();
+            if td.hwnd == 0 {
+                continue;
+            }
+            let owner = hwnd(td.hwnd as isize);
+            if !IsWindow(Some(owner)).as_bool() {
+                continue;
+            }
+            let owner_pid = window_pid(td.hwnd as isize);
+            if owner_pid == 0 || owner_pid == pid || owner_pid == std::process::id() {
+                // Skip dead owners, Explorer's own system icons (volume/network/battery), and ourselves.
+                continue;
+            }
+            let tip = if btn.i_string > 0 {
+                let mut buf = [0u16; 256];
+                if ReadProcessMemory(proc_h, btn.i_string as *const c_void, buf.as_mut_ptr() as *mut c_void, buf.len() * 2, Some(&mut read)).is_ok() {
+                    text(&buf)
+                } else {
+                    String::new()
+                }
+            } else {
+                String::new()
+            };
+            let img = if td.hicon != 0 {
+                image::from_hicon(HICON(td.hicon as _)).map(std::sync::Arc::new)
+            } else {
+                None
+            };
+            let fake_req = Request {
+                what: ADD,
+                hwnd: td.hwnd as isize,
+                uid: td.uid,
+                flags: 0,
+                callback: td.callback,
+                hicon: td.hicon as isize,
+                tip: tip.clone(),
+                state: 0,
+                mask: 0,
+                info: String::new(),
+                version: 0,
+                title: String::new(),
+                guid: 0,
+            };
+            let pk = pin_key(&fake_req, false);
+            out.push(Icon {
+                hwnd: td.hwnd as isize,
+                uid: td.uid,
+                guid: 0,
+                pin_key: pk,
+                tip,
+                image: img,
+                hidden: btn.fs_state & TBSTATE_HIDDEN_FLAG != 0,
+                callback: td.callback,
+                version: 0,
+            });
+        }
+
+        let _ = VirtualFreeEx(proc_h, remote, 0, MEM_RELEASE);
+        let _ = CloseHandle(proc_h);
+    }
+    out
+}
+
+fn read_explorer_icons() -> Vec<Icon> {
+    let mut out = vec![];
+    let mut toolbars = vec![];
+    unsafe {
+        if let Some(ex) = explorer() {
+            if let Ok(notify) = FindWindowExW(Some(ex), None, w!("TrayNotifyWnd"), None) {
+                if let Ok(pager) = FindWindowExW(Some(notify), None, w!("SysPager"), None) {
+                    if let Ok(tb) = FindWindowExW(Some(pager), None, w!("ToolbarWindow32"), None) {
+                        toolbars.push(tb);
+                    }
+                }
+            }
+        }
+        if let Ok(ov) = FindWindowW(w!("NotifyIconOverflowWindow"), None) {
+            if let Ok(tb) = FindWindowExW(Some(ov), None, w!("ToolbarWindow32"), None) {
+                toolbars.push(tb);
+            }
+        }
+    }
+    for tb in toolbars {
+        for icon in read_explorer_toolbar(tb) {
+            if icon.image.is_none() || icon.of_windows() {
+                continue;
+            }
+            if !out.iter().any(|existing: &Icon| existing.hwnd == icon.hwnd && existing.uid == icon.uid) {
+                out.push(icon);
+            }
+        }
+    }
+    out
+}
+
+fn merge_seeded(list: &mut Vec<Icon>, seeded: Vec<Icon>) -> bool {
+    let mut changed = false;
+    for icon in seeded {
+        if !list.iter().any(|existing| existing.hwnd == icon.hwnd && existing.uid == icon.uid) {
+            list.push(icon);
+            changed = true;
+        }
+    }
+    changed
+}
+
 unsafe extern "system" fn proc(h: HWND, m: u32, w: WPARAM, l: LPARAM) -> LRESULT {
     unsafe {
         match m {
@@ -445,20 +636,36 @@ unsafe extern "system" fn proc(h: HWND, m: u32, w: WPARAM, l: LPARAM) -> LRESULT
                 let bar = lend_tasks(h);
                 // Explorer raises its own window now and then; whoever is in front gets the icons.
                 let mut first = FindWindowW(w!("Shell_TrayWnd"), None).ok();
+                let mut raised = false;
                 if first.is_some_and(|f| f != h) {
                     let _ = SetWindowPos(h, Some(HWND_TOPMOST), 0, 0, 0, 0, SWP_NOMOVE | SWP_NOSIZE | SWP_NOACTIVATE);
                     first = FindWindowW(w!("Shell_TrayWnd"), None).ok();
+                    raised = true;
                 }
                 let mut ask = vec![];
-                let dead = HOST.with_borrow_mut(|host| {
+                let mut should_seed = raised;
+                let changed = HOST.with_borrow_mut(|host| {
                     let host = host.as_mut()?;
                     let n = host.icons.len();
                     host.icons.retain(|i| IsWindow(Some(hwnd(i.hwnd))).as_bool());
                     ask = host.restart.tick(bar, first == Some(h), &host.icons, window_pid);
+                    should_seed |= !ask.is_empty();
                     (n != host.icons.len()).then(|| (host.post.clone(), host.icons.clone()))
                 });
-                if let Some((p, i)) = dead {
+                if let Some((p, i)) = changed {
                     p(Event::Icons(i));
+                }
+                if should_seed {
+                    let seeded = read_explorer_icons();
+                    if !seeded.is_empty() {
+                        let ev = HOST.with_borrow_mut(|host| {
+                            let host = host.as_mut()?;
+                            merge_seeded(&mut host.icons, seeded).then(|| (host.post.clone(), host.icons.clone()))
+                        });
+                        if let Some((p, i)) = ev {
+                            p(Event::Icons(i));
+                        }
+                    }
                 }
                 for owner in ask {
                     let _ = PostMessageW(Some(hwnd(owner)), RegisterWindowMessageW(w!("TaskbarCreated")), WPARAM(0), LPARAM(0));
@@ -497,11 +704,15 @@ pub fn start(post: Post<Event>) {
         // Programs running as administrator are allowed to talk to us, and so are the ones below.
         let _ = ChangeWindowMessageFilterEx(h, WM_COPYDATA, MSGFLT_ALLOW, None);
         let bar = lend_tasks(h);
-        HOST.with_borrow_mut(|host| {
-            if let Some(host) = host {
-                host.restart.bar = bar;
-            }
+        let seeded = read_explorer_icons();
+        let initial = HOST.with_borrow_mut(|host| {
+            let host = host.as_mut()?;
+            host.restart.bar = bar;
+            merge_seeded(&mut host.icons, seeded).then(|| (host.post.clone(), host.icons.clone()))
         });
+        if let Some((p, i)) = initial {
+            p(Event::Icons(i));
+        }
         let _ = SetWindowPos(h, Some(HWND_TOPMOST), 0, 0, 0, 0, SWP_NOMOVE | SWP_NOSIZE | SWP_NOACTIVATE);
         WINDOW.store(id(h), Relaxed);
         SetTimer(Some(h), RAISE, 2000, None);
@@ -720,5 +931,15 @@ mod tests {
         msg.shared = 0x1234;
         msg.data.size = 48;
         assert!(!appbar_needs_remarshal(64, &msg));
+    }
+    #[test]
+    fn seed_from_explorer_live() {
+        let icons = read_explorer_icons();
+        println!("Seeded {} icons from Explorer:", icons.len());
+        for i in &icons {
+            println!("  pin_key={} hwnd=0x{:X} uid={} hidden={} img={} tip={:?}", i.pin_key, i.hwnd, i.uid, i.hidden, i.image.is_some(), i.tip);
+        }
+        assert_eq!(size_of::<TbButton64>(), 32);
+        assert_eq!(size_of::<ExplorerTrayData>(), 32);
     }
 }
