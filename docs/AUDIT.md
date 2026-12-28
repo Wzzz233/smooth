@@ -159,3 +159,30 @@
 - 托盘补种解决了症状，但当前“定时器反复扫描 + tray 线程同步跨进程读 + 不完整的 GUID/`pin_key`/隐藏态处理”既违反性能原则，也仍会丢失或重复图标，**不能作为最终方案合入**；需要重做为一次性、事件驱动、异步扫描的状态机。
 - IME 指示的视觉接入方式符合上游结构，但 90 ms 永久轮询和 `GetKeyState`/IMM32 查询可靠性问题，**同样不能按现状合入**；需要改为复用现有前台/键盘事件驱动并按需查询。
 - 以上问题修改并满足第 5 节验收清单前，本 fork 分支不应视为达到“保留原仓库高性能与美观性、且不丢托盘图标”的目标。
+
+---
+
+## 7. 整改结果与审计口径核验（v0.6.1）
+
+### 7.1 实机核验对原审计口径的修正
+
+1. **`TBBUTTON.i_string` 在 Windows 11 实机并非空字符串**：在当前主机（Windows 11 x64）运行 `seed_from_explorer_live` 读出 19 个真实图标（含 NVIDIA 提权进程），全部 `img=true`、`hidden=false`，且完整返回中英文/emoji/多行 tooltip，耗时 ~10 ms。仍按更稳妥的方案改为优先 `TB_GETBUTTONTEXTW`（写入远端缓冲区）、失败再按指针回退读取。
+2. **`GetAsyncKeyState(VK_CAPITAL)` 不适合判断 CapsLock 开关态**：它报告按下状态而非可靠的锁存位。整改改为在拥有消息队列的主线程启动时 `sync_caps()` 初始化，并由现有 `WH_KEYBOARD_LL` 钩子在非重复 `VK_CAPITAL` 按下时原子翻转；无钩子模式下再回退到带队列线程的 `GetKeyState`。
+3. **`news(full)` 已在全屏视频时抑制 `Pill::Ime`**：`crates/shell/src/app.rs` 中 `Pill::Ime` 原本就在 `!full && (...)` 分支内，与 `Toast`/`Shot`/`Code` 对称。
+4. **语言名称保持原生自称（endonyms）**：如 `简体中文`、`Deutsch`、`Français`、`English`，与 `crates/core/src/lang/*.txt` 的 `@name` 约定一致，不做二次翻译。
+5. **已知系统边界**：Explorer 的 32 字节 `TRAYDATA` 不含 GUID，因此当程序在省略 `hwnd` 的情况下发来 GUID 请求时，无法仅凭 `TRAYDATA` 匹配尚未见过任何带 `hwnd` 请求的补种条目；一旦收到过任意一次带 `hwnd` 的 `ADD/MODIFY/SETVERSION`，后续无 `hwnd` 的 GUID 请求即可完整命中。
+
+### 7.2 已落地修改
+
+- **托盘补种（`crates/platform/src/tray.rs`、`crates/shell/src/{input,views/bar,views/quick}.rs`）**
+  - 移除 `start()` 同步扫描和 `WM_TIMER` 中的周期扫描；改为独立后台线程 `tray-seed`（空闲阻塞在 `mpsc::recv()`），通过 `WM_APP_SEEDED` 和 generation 序号回到 tray 线程合并。
+  - 仅在启动后一次、Explorer taskbar HWND 变化、`Restart::tick` 收尾有 `ask`、以及未知图标的 `NIM_MODIFY`/`NIM_DELETE`/`NIM_SETVERSION` 到达（带 1.5 s `SeedGate` 去抖）时触发。
+  - `SETVERSION` / `ADD` / `MODIFY` 统一通过 `bind_guid` 绑定 GUID 并保留 `legacy_pin_key`；新增 `matches_pin` / `effective_pin_key`，确保固定前后的 `app:` 与 `guid:` key 均不会掉出 bar 或无法取消固定。
+  - 新增 `dedup_seeded`（主栏/溢出栏任一可见即视为非隐藏）与 `merge_seeded`（补全缺失的 icon/tip/callback，刷新未确认的补种条目但不覆盖在线条目）。
+  - 缓存 PID→exe 路径；保留 `image: None` 的补种占位供后续 `NIM_MODIFY` 命中；为 x64 结构体添加 `offset_of!` 单测；将 `seed_from_explorer_live` 标记为 `#[ignore]`；修复 FFI 结构体 `dead_code` 风险。
+- **IME / CapsLock（`crates/platform/src/ime.rs`、`crates/platform/src/keys.rs`、`crates/shell/src/{app,state,views/bar}.rs`、`crates/core/src/lang/*.txt`）**
+  - 删除 90 ms 永久轮询循环，改为复用 `wins::watch`（`Change::Foreground`）与 `keys::hook`（仅在 CapsLock/IME 相关按键上发送非阻塞 `try_send`）驱动的空闲零唤醒 worker，并做 50 ms 合包去抖。
+  - 仅对 CJK 布局（0x04/0x11/0x12）发起跨进程 `WM_IME_CONTROL` 查询；引入 `QueryIme::{NotNeeded, Ok, Failed}` 与 `Tracker`，查询失败或受 UIPI 阻塞时保留旧状态，绝不误判为 `英` 误弹。
+  - 下调 `Pill::Ime` 优先级至 `Volume` / `Shot` / `Toast` / `Code` 之后、`Timer` / `Media` / `Next` / `Agents` / `Idle` 之前。
+  - 将 `全` 改为 `tr("Full")` 并补齐全部 15 个非英语语言目录，无障碍文案同步包含 `Full` / `CAPS`。
+  - 补充 `Tracker`、按键过滤、CJK 判定、`SeedGate`、GUID `SETVERSION`/`DELETE`/pin 稳定性、`dedup`/`merge_seeded`、以及 `Pill::Ime` 优先级单测。
