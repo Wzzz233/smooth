@@ -6,10 +6,10 @@ use std::sync::atomic::{AtomicBool, Ordering::Relaxed};
 use std::sync::mpsc::{self, SyncSender};
 use std::sync::OnceLock;
 use std::time::{Duration, Instant};
-use windows::Win32::Foundation::{LPARAM, WPARAM};
+use windows::Win32::Foundation::{HWND, LPARAM, WPARAM};
 use windows::Win32::UI::Input::Ime::ImmGetDefaultIMEWnd;
 use windows::Win32::UI::Input::KeyboardAndMouse::{GetKeyState, GetKeyboardLayout, VK_CAPITAL};
-use windows::Win32::UI::WindowsAndMessaging::{GetForegroundWindow, GetWindowThreadProcessId, PeekMessageW, SendMessageTimeoutW, MSG, PM_NOREMOVE, SMTO_ABORTIFHUNG};
+use windows::Win32::UI::WindowsAndMessaging::{GetForegroundWindow, GetGUIThreadInfo, GetWindowThreadProcessId, PeekMessageW, SendMessageTimeoutW, GUITHREADINFO, MSG, PM_NOREMOVE, SMTO_ABORTIFHUNG};
 
 const WM_IME_CONTROL: u32 = 0x0283;
 const IMC_GETCONVERSIONMODE: usize = 0x0001;
@@ -241,14 +241,34 @@ fn read_caps() -> bool {
     }
 }
 
+/// Pick the keyboard-focus window over the active top-level window when both are reported.
+fn pick_focus(focus: isize, active: isize) -> Option<isize> {
+    (focus != 0).then_some(focus).or((active != 0).then_some(active))
+}
+
+/// Ask the kernel for the foreground thread's actual keyboard-focus window (crosses process
+/// boundaries for embedded hosts such as WebView2 in a single call), falling back to the
+/// foreground top-level window when unavailable.
+fn focus_window() -> HWND {
+    unsafe {
+        let mut gti = GUITHREADINFO { cbSize: size_of::<GUITHREADINFO>() as u32, ..Default::default() };
+        if GetGUIThreadInfo(0, &mut gti).is_ok() {
+            if let Some(h) = pick_focus(gti.hwndFocus.0 as isize, gti.hwndActive.0 as isize) {
+                return HWND(h as _);
+            }
+        }
+        GetForegroundWindow()
+    }
+}
+
 pub fn current() -> Option<Reading> {
     unsafe {
-        let fg = GetForegroundWindow();
-        if fg.is_invalid() {
+        let target = focus_window();
+        if target.is_invalid() {
             return None;
         }
         let mut pid = 0u32;
-        let tid = GetWindowThreadProcessId(fg, Some(&mut pid));
+        let tid = GetWindowThreadProcessId(target, Some(&mut pid));
         if tid == 0 || pid == std::process::id() {
             return None;
         }
@@ -259,7 +279,7 @@ pub fn current() -> Option<Reading> {
         let ime = if !uses_cjk_ime(lang_id) {
             QueryIme::NotNeeded
         } else {
-            let ime_wnd = ImmGetDefaultIMEWnd(fg);
+            let ime_wnd = ImmGetDefaultIMEWnd(target);
             if ime_wnd.is_invalid() {
                 QueryIme::Failed
             } else {
@@ -395,5 +415,12 @@ mod tests {
         assert!(!uses_cjk_ime(0x0409));
         assert!(!uses_cjk_ime(0x0407));
         assert!(!uses_cjk_ime(0x0419));
+    }
+
+    #[test]
+    fn pick_focus_prefers_focus_then_active() {
+        assert_eq!(pick_focus(0x9015C, 0xB0A0A), Some(0x9015C));
+        assert_eq!(pick_focus(0, 0xB0A0A), Some(0xB0A0A));
+        assert_eq!(pick_focus(0, 0), None);
     }
 }
