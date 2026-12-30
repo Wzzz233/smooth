@@ -3,6 +3,7 @@ use crate::color::Color;
 use crate::i18n::tr;
 use crate::search::fold;
 use serde::{Deserialize, Serialize, Serializer};
+use std::sync::OnceLock;
 use std::time::{Duration, Instant};
 
 /// The clipboard can report the same capture more than once. Use the stash's
@@ -47,6 +48,15 @@ pub struct Picture {
     pub shot: bool,
 }
 
+#[derive(Clone, Debug, Default)]
+struct CachedWords(OnceLock<String>);
+
+impl PartialEq for CachedWords {
+    fn eq(&self, _: &Self) -> bool {
+        true
+    }
+}
+
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
 pub struct StashItem {
     pub id: u64,
@@ -55,6 +65,8 @@ pub struct StashItem {
     pub kind: StashKind,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub picture: Option<Picture>,
+    #[serde(skip)]
+    folded: CachedWords,
 }
 
 /// A part of the list.
@@ -113,25 +125,26 @@ impl StashItem {
             Sort::Files => matches!(self.kind, StashKind::Files(_)),
         }
     }
-    /// What a search looks through.
-    fn words(&self) -> String {
+    /// Folded text of `kind`, computed once on first search.
+    fn folded_kind(&self) -> &str {
         const FAR: usize = 20_000;
-        let mut t = match &self.kind {
-            StashKind::Text(t) => t.chars().take(FAR).collect(),
-            StashKind::Files(f) => f.iter().flat_map(|f| [f.as_str(), "\n"]).collect(),
-            StashKind::Code { code, from } => format!("{code}\n{from}\ncode\n{}", tr("Code")),
+        self.folded.0.get_or_init(|| match &self.kind {
+            StashKind::Text(t) => t.chars().take(FAR).map(fold).collect(),
+            StashKind::Files(f) => f.iter().flat_map(|f| f.chars().chain(['\n'])).take(FAR).map(fold).collect(),
+            StashKind::Code { code, from } => code.chars().chain(['\n']).chain(from.chars()).take(FAR).map(fold).collect(),
             StashKind::Image(_) => String::new(),
+        })
+    }
+    fn matches(&self, words: &[String]) -> bool {
+        let body = self.folded_kind();
+        let has_tag = |w: &str| -> bool {
+            let folded_eq = |s: &str| s.chars().map(fold).collect::<String>().contains(w);
+            (matches!(self.kind, StashKind::Code { .. }) && ("code".contains(w) || folded_eq(tr("Code"))))
+                || (self.face().is_some() && ("picture".contains(w) || folded_eq(tr("Picture"))))
+                || (self.shot() && ("screenshot".contains(w) || folded_eq(tr("Screenshot"))))
+                || (self.link().is_some() && "link".contains(w))
         };
-        if self.face().is_some() {
-            t += &format!("\npicture\n{}", tr("Picture"));
-        }
-        if self.shot() {
-            t += &format!("\nscreenshot\n{}", tr("Screenshot"));
-        }
-        if self.link().is_some() {
-            t += "\nlink";
-        }
-        t.chars().map(fold).collect()
+        words.iter().all(|w| body.contains(w.as_str()) || has_tag(w))
     }
     fn weight(&self) -> u64 {
         match &self.kind {
@@ -208,7 +221,7 @@ impl Stash {
             Some(i) => self.items.remove(i),
             None => {
                 self.next += 1;
-                StashItem { id: self.next, at, pinned: false, kind, picture: None }
+                StashItem { id: self.next, at, pinned: false, kind, picture: None, folded: CachedWords::default() }
             }
         };
         new.at = at;
@@ -257,10 +270,7 @@ impl Stash {
         let words: Vec<String> = query.split_whitespace().map(|w| w.chars().map(fold).collect()).collect();
         let mut v: Vec<&StashItem> = self.items.iter().filter(|i| i.is(sort)).collect();
         if !words.is_empty() {
-            v.retain(|i| {
-                let t = i.words();
-                words.iter().all(|w| t.contains(w.as_str()))
-            });
+            v.retain(|i| i.matches(&words));
         }
         v.sort_by_key(|i| !i.pinned);
         v.iter().map(|i| i.id).collect()
@@ -369,7 +379,7 @@ mod tests {
     }
     #[test]
     fn knows_what_it_is() {
-        let of = |k| StashItem { id: 1, at: 0, pinned: false, kind: k, picture: None };
+        let of = |k| StashItem { id: 1, at: 0, pinned: false, kind: k, picture: None, folded: CachedWords::default() };
         assert_eq!(of(text(" https://a.example/x \n")).link(), Some("https://a.example/x"));
         assert_eq!(of(text("see https://a.example/x")).link(), None);
         assert!(of(text("#7aa2f7")).color().is_some() && of(text("#7aa2f")).color().is_none() && of(text("#general")).color().is_none());

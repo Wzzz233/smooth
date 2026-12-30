@@ -207,7 +207,11 @@ fn apply(list: &mut Vec<Icon>, r: &Request, image: impl Fn(isize) -> Option<Pixe
             false
         }),
         ADD | MODIFY => {
+            const MAX_ICONS: usize = 256;
             if r.what == MODIFY && at.is_none() {
+                return None;
+            }
+            if at.is_none() && list.len() >= MAX_ICONS {
                 return None;
             }
             let i = at.unwrap_or_else(|| {
@@ -359,9 +363,16 @@ impl Host {
 }
 thread_local!(static HOST: RefCell<Option<Host>> = const { RefCell::new(None) });
 static WINDOW: AtomicIsize = AtomicIsize::new(0);
+static EXPLORER: AtomicIsize = AtomicIsize::new(0);
 
 fn explorer() -> Option<HWND> {
-    crate::taskbar::explorer_bars().into_iter().next()
+    let cached = EXPLORER.load(Relaxed);
+    if cached != 0 && cached != WINDOW.load(Relaxed) && unsafe { IsWindow(Some(hwnd(cached))).as_bool() } {
+        return Some(hwnd(cached));
+    }
+    let found = crate::taskbar::explorer_bars().into_iter().next();
+    EXPLORER.store(found.map_or(0, id), Relaxed);
+    found
 }
 /// Explorer sends this to whichever window is called `Shell_TrayWnd` while it starts its taskbar.
 /// Forwarded with `SendMessage`, Explorer runs the startup inside our synchronous send and
@@ -443,6 +454,14 @@ unsafe fn forward_appbar(w: WPARAM, c: &COPYDATASTRUCT) -> LRESULT {
     }
     let mut msg = unsafe { std::ptr::read_unaligned(c.lpData as *const AppBarMsg) };
     if !appbar_needs_remarshal(c.cbData, &msg) {
+        return raw();
+    }
+    let sender = if w.0 != 0 {
+        w.0 as isize
+    } else {
+        msg.data.hwnd as isize
+    };
+    if sender != 0 && window_pid(sender) != msg.source_pid {
         return raw();
     }
     let (Some(eh), Some(sh)) = (explorer(), sh_shared()) else {
@@ -1174,6 +1193,19 @@ mod tests {
         assert!(g.allow(t0 + Duration::from_millis(200), 200, false), "Explorer taskbar handle changed");
         assert!(!g.allow(t0 + Duration::from_millis(500), 200, false));
         assert!(g.allow(t0 + SEED_COOLDOWN + Duration::from_millis(200), 200, false), "cooldown elapsed");
+    }
+    #[test]
+    fn tray_icon_list_is_bounded() {
+        let mut list = vec![];
+        for uid in 0..300u32 {
+            let r = parse(&wire(ADD, uid, 0, "")).unwrap();
+            let got = apply(&mut list, &r, |_| None, |_| {});
+            assert_eq!(got.is_some(), uid < 256);
+        }
+        assert_eq!(list.len(), 256);
+        let modify = parse(&wire(MODIFY, 0, NIF_TIP.0, "updated")).unwrap();
+        assert_eq!(apply(&mut list, &modify, |_| None, |_| {}), Some(true));
+        assert_eq!(list[0].tip, "updated");
     }
     #[cfg(target_pointer_width = "64")]
     #[test]

@@ -3,7 +3,7 @@ use crate::sqlite::Db;
 use crate::Post;
 use smooth_core::looks::{Asks, Looks};
 use smooth_core::toast::{face, lines, link, Face};
-use std::collections::HashSet;
+use std::collections::{HashMap, HashSet};
 use std::ffi::CStr;
 use std::fs::File;
 use std::path::PathBuf;
@@ -82,6 +82,7 @@ fn read(known: &[Note]) -> Option<Vec<Note>> {
 fn notes(db: &Db, now: i64, booted: i64, known: &[Note]) -> Option<Vec<Note>> {
     // One that has run out stays there for a while. Some are only good until Windows starts anew.
     const ALL: &CStr = c"SELECT n.Id, n.Payload, h.PrimaryId, n.ArrivalTime, CASE WHEN n.ExpiresOnReboot IN (1, 'TRUE') THEN n.BootId END FROM Notification n JOIN NotificationHandler h ON h.RecordId = n.HandlerId WHERE n.Type = 'toast' AND (coalesce(n.ExpiryTime, 0) = 0 OR n.ExpiryTime > ?1)";
+    let mut names: HashMap<String, String> = known.iter().map(|n| (n.aumid.clone(), n.app.clone())).collect();
     let mut out = vec![];
     for row in db.rows(ALL, (now + EPOCH) * SECOND)? {
         let [id, xml, sender, at, boot] = <[String; 5]>::try_from(row).ok()?;
@@ -91,9 +92,10 @@ fn notes(db: &Db, now: i64, booted: i64, known: &[Note]) -> Option<Vec<Note>> {
         }
         let mut lines = lines(&xml);
         let title = if lines.is_empty() { String::new() } else { lines.remove(0) };
+        let app = names.entry(sender.clone()).or_insert_with(|| crate::apps::sender_name(&sender)).clone();
         out.push(Note {
             id: id.parse().ok()?,
-            app: known.iter().find(|n| n.aumid == sender).map_or_else(|| crate::apps::sender_name(&sender), |n| n.app.clone()),
+            app,
             aumid: sender,
             title,
             body: lines.join("\n"),
@@ -155,7 +157,7 @@ fn watch(tx: Sender<Cmd>) {
                 }
             }
             // One notification is dozens of writes within a second.
-            std::thread::sleep(if told { Duration::from_millis(250) } else { TURN });
+            std::thread::sleep(if told { Duration::from_millis(250) } else { IDLE });
         }
         if let Some(h) = h {
             let _ = FindCloseChangeNotification(h);

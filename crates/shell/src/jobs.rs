@@ -407,8 +407,21 @@ pub fn agents(link: &Link) {
 }
 /// Reads the limits the tools left on this computer, and whatever else the settings name.
 pub fn limits(link: &Link, cfg: &smooth_core::config::Ai) {
+    static BUSY: AtomicBool = AtomicBool::new(false);
+    static GEN: AtomicU64 = AtomicU64::new(0);
+    struct BusyGuard;
+    impl Drop for BusyGuard {
+        fn drop(&mut self) {
+            BUSY.store(false, SeqCst);
+        }
+    }
+    if BUSY.swap(true, SeqCst) {
+        return;
+    }
+    let generation = GEN.fetch_add(1, SeqCst) + 1;
     let (link, cfg) = (link.clone(), cfg.clone());
     thread("limits", move || {
+        let _guard = BusyGuard;
         let f = claude_file();
         let app = claude_app_file();
         let claude = app.is_some();
@@ -448,7 +461,7 @@ pub fn limits(link: &Link, cfg: &smooth_core::config::Ai) {
             _ => 2 + maker.iter().position(|m| *m == p.maker).unwrap_or(0),
         });
         // A slow custom source may have kept this worker alive across an account switch.
-        if home.as_ref().and_then(|p| age(&p.join("auth.json"))) == codex_since {
+        if generation == GEN.load(SeqCst) && home.as_ref().and_then(|p| age(&p.join("auth.json"))) == codex_since {
             link.send(Msg::Limits(all, found));
         }
     });
@@ -456,11 +469,14 @@ pub fn limits(link: &Link, cfg: &smooth_core::config::Ai) {
 /// A page, asked for at most every five minutes.
 fn fetched(url: &str) -> String {
     static KEPT: Mutex<Vec<(String, Instant, String)>> = Mutex::new(vec![]);
-    let mut kept = KEPT.lock().unwrap();
-    if let Some(k) = kept.iter().find(|k| k.0 == url && k.1.elapsed().as_secs() < 290) {
-        return k.2.clone();
+    {
+        let kept = KEPT.lock().unwrap_or_else(|e| e.into_inner());
+        if let Some(k) = kept.iter().find(|k| k.0 == url && k.1.elapsed().as_secs() < 290) {
+            return k.2.clone();
+        }
     }
     let text = os::web::get(url).unwrap_or_default();
+    let mut kept = KEPT.lock().unwrap_or_else(|e| e.into_inner());
     kept.retain(|k| k.0 != url);
     kept.push((url.into(), Instant::now(), text.clone()));
     text

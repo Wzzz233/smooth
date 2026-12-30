@@ -237,25 +237,33 @@ pub fn events(text: &str, from: Date, to: Date, to_local: &dyn Fn(i64) -> i64) -
             continue;
         }
         let start = here(first, zone);
-        let len = (r.end.or(r.length.map(|l| start + l)).unwrap_or(start + if all_day { DAY } else { 0 }) - start).max(0);
+        let Some(end) = (match (r.end, r.length) {
+            (Some(e), _) => Some(e),
+            (None, Some(l)) => start.checked_add(l),
+            (None, None) => start.checked_add(if all_day { DAY } else { 0 }),
+        }) else {
+            continue;
+        };
+        let len = end.saturating_sub(start).max(0);
         let mut starts = vec![];
         if r.rule.is_empty() || r.recurrence_id.is_some() {
             starts.push(start);
         } else {
             // It repeats by the clocks of its zone. Those here may change on another day, so each one is translated by itself.
-            repeat(&r.rule, first, lo - len - APART, hi + APART, &|u| zone.map_or_else(|| to_local(u), |z| z.clock(u)), &mut steps, &mut |t| starts.push(here(t, zone)));
+            repeat(&r.rule, first, lo.saturating_sub(len).saturating_sub(APART), hi.saturating_add(APART), &|u| zone.map_or_else(|| to_local(u), |z| z.clock(u)), &mut steps, &mut |t| starts.push(here(t, zone)));
         }
         starts.extend(&r.more);
         starts.sort();
         starts.dedup();
         let skip: HashSet<i64> = r.skip.iter().copied().collect();
         for s in starts {
+            let Some(end) = s.checked_add(len) else { continue };
             let gone = skip.contains(&s) || r.recurrence_id.is_none() && moved.contains(&(r.uid.as_str(), s));
-            if !gone && s < hi && (s + len > lo || s >= lo) {
+            if !gone && s < hi && (end > lo || s >= lo) {
                 if out.len() == EVENTS {
                     break;
                 }
-                out.push(Event { title: r.title.clone(), place: r.place.clone(), start: s, end: s + len, all_day });
+                out.push(Event { title: r.title.clone(), place: r.place.clone(), start: s, end, all_day });
             }
         }
     }
@@ -594,6 +602,7 @@ mod tests {
         for bad in ["P1M", "PT", "P", "-PT1H", "PT1H5", "PTXH"] {
             assert_eq!(len(&format!("DTSTART:20261222T090000\r\nDURATION:{bad}")), [0], "{bad}");
         }
+        assert!(len("DTSTART:20261222T090000\r\nDURATION:P106751991167300D").is_empty(), "overflowing duration is skipped");
     }
     #[test]
     fn garbage_is_harmless() {

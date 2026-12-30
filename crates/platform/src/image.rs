@@ -72,6 +72,16 @@ impl Pixels {
     }
 }
 
+const MAX_PIXELS: u64 = 64 * 1024 * 1024;
+
+fn checked_bgra_len(w: u32, h: u32) -> Option<usize> {
+    let pixels = (w as u64).checked_mul(h as u64)?;
+    if pixels == 0 || pixels > MAX_PIXELS {
+        return None;
+    }
+    usize::try_from(pixels.checked_mul(4)?).ok()
+}
+
 pub(crate) fn wic() -> Result<IWICImagingFactory> {
     unsafe { CoCreateInstance(&CLSID_WICImagingFactory, None, CLSCTX_INPROC_SERVER) }
 }
@@ -90,9 +100,10 @@ fn copy_out(f: &IWICImagingFactory, src: &IWICBitmapSource, max: u32) -> Result<
             s.Initialize(&src, w, h, WICBitmapInterpolationModeFant)?;
             src = s.cast()?;
         }
+        let len = checked_bgra_len(w, h).ok_or_else(|| Error::from(E_FAIL))?;
         let c = f.CreateFormatConverter()?;
         c.Initialize(&src, &GUID_WICPixelFormat32bppPBGRA, WICBitmapDitherTypeNone, None, 0.0, WICBitmapPaletteTypeCustom)?;
-        let mut bgra = vec![0u8; w as usize * h as usize * 4];
+        let mut bgra = vec![0u8; len];
         c.CopyPixels(std::ptr::null(), w * 4, &mut bgra)?;
         Ok(Pixels { w, h, bgra })
     }
@@ -155,16 +166,17 @@ pub fn from_hbitmap(b: HBITMAP) -> Option<Pixels> {
         if GetObjectW(b.into(), size_of::<BITMAP>() as i32, Some(&mut m as *mut _ as _)) == 0 || m.bmWidth <= 0 || m.bmHeight == 0 {
             return None;
         }
-        let (w, h) = (m.bmWidth, m.bmHeight.abs());
+        let (w, h) = (m.bmWidth, m.bmHeight.unsigned_abs());
+        let len = checked_bgra_len(w as u32, h)?;
         let mut bi = BITMAPINFO {
-            bmiHeader: BITMAPINFOHEADER { biSize: size_of::<BITMAPINFOHEADER>() as u32, biWidth: w, biHeight: -h, biPlanes: 1, biBitCount: 32, ..Default::default() },
+            bmiHeader: BITMAPINFOHEADER { biSize: size_of::<BITMAPINFOHEADER>() as u32, biWidth: w, biHeight: -(h as i32), biPlanes: 1, biBitCount: 32, ..Default::default() },
             ..Default::default()
         };
-        let mut bgra = vec![0u8; w as usize * h as usize * 4];
+        let mut bgra = vec![0u8; len];
         let dc = GetDC(None);
-        let n = GetDIBits(dc, b, 0, h as u32, Some(bgra.as_mut_ptr() as _), &mut bi, DIB_RGB_COLORS);
+        let n = GetDIBits(dc, b, 0, h, Some(bgra.as_mut_ptr() as _), &mut bi, DIB_RGB_COLORS);
         ReleaseDC(None, dc);
-        (n != 0).then_some(Pixels { w: w as u32, h: h as u32, bgra })
+        (n != 0).then_some(Pixels { w: w as u32, h, bgra })
     }
 }
 fn premultiply(p: &mut Pixels) {
@@ -251,5 +263,13 @@ mod tests {
         p.blur(6);
         assert!(p.bgra.iter().all(|v| *v == 100));
         assert_eq!(p.shrink(4, 4).bgra, vec![100; 64]);
+    }
+    #[test]
+    fn checked_bgra_len_rejects_oversized_and_overflow() {
+        assert_eq!(checked_bgra_len(0, 10), None);
+        assert_eq!(checked_bgra_len(100, 100), Some(40_000));
+        assert_eq!(checked_bgra_len(7680, 4320), Some(7680 * 4320 * 4));
+        assert_eq!(checked_bgra_len(20_000, 20_000), None);
+        assert_eq!(checked_bgra_len(u32::MAX, u32::MAX), None);
     }
 }

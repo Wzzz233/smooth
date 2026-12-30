@@ -58,6 +58,12 @@ pub fn watch(h: isize) {
 const LONGEST: usize = 200_000;
 /// Nor are more files than this. A part of them would look like all, and long lists take Windows ever longer.
 const MOST_FILES: u32 = 2_000;
+/// Upper bounds on clipboard allocations before copying out of shared memory.
+const MAX_TEXT_BYTES: usize = LONGEST * 2 + 64;
+const MAX_PNG_BYTES: usize = 32 * 1024 * 1024;
+const MAX_DIB_BYTES: usize = 144 * 1024 * 1024;
+const MAX_DIB_PIXELS: u64 = 36 * 1024 * 1024;
+const MAX_META_BYTES: usize = 4_096;
 /// The name under which programs leave a picture as a PNG file.
 const PNG: PCWSTR = w!("PNG");
 
@@ -65,20 +71,24 @@ const PNG: PCWSTR = w!("PNG");
 /// # Safety
 /// `g` must be a live handle.
 pub unsafe fn text_in(g: HGLOBAL) -> Option<String> {
-    let b = unsafe { copy(g) }?;
+    let b = unsafe { copy(g, MAX_TEXT_BYTES) }?;
     let t = crate::util::text(&b.as_chunks::<2>().0.iter().map(|c| u16::from_le_bytes(*c)).collect::<Vec<_>>());
     (!t.trim().is_empty() && t.len() < LONGEST).then_some(t)
 }
-fn bytes(format: u32) -> Option<Vec<u8>> {
-    unsafe { copy(HGLOBAL(GetClipboardData(format).ok()?.0)) }
+fn bytes(format: u32, limit: usize) -> Option<Vec<u8>> {
+    unsafe { copy(HGLOBAL(GetClipboardData(format).ok()?.0), limit) }
 }
-unsafe fn copy(g: HGLOBAL) -> Option<Vec<u8>> {
+unsafe fn copy(g: HGLOBAL, limit: usize) -> Option<Vec<u8>> {
     unsafe {
+        let len = GlobalSize(g);
+        if len == 0 || len > limit {
+            return None;
+        }
         let p = GlobalLock(g) as *const u8;
         if p.is_null() {
             return None;
         }
-        let v = std::slice::from_raw_parts(p, GlobalSize(g)).to_vec();
+        let v = std::slice::from_raw_parts(p, len).to_vec();
         let _ = GlobalUnlock(g);
         Some(v)
     }
@@ -116,9 +126,9 @@ fn secret() -> bool {
     let named = |name| Some(unsafe { RegisterClipboardFormatW(name) }).filter(|f| has(*f));
     named(w!("ExcludeClipboardContentFromMonitorProcessing")).is_some()
         || named(w!("Clipboard Viewer Ignore")).is_some()
-        || named(w!("CanIncludeInClipboardHistory")).and_then(bytes).is_some_and(|b| b.first() == Some(&0))
+        || named(w!("CanIncludeInClipboardHistory")).and_then(|f| bytes(f, MAX_META_BYTES)).is_some_and(|b| b.first() == Some(&0))
         // A page cannot mark anything as secret, but Chrome, Edge and the like leave its address.
-        || named(w!("Chromium internal source URL")).and_then(bytes).is_some_and(|b| from_passwords(&b))
+        || named(w!("Chromium internal source URL")).and_then(|f| bytes(f, MAX_META_BYTES)).is_some_and(|b| from_passwords(&b))
 }
 /// Whether an address is a page of Google Password Manager.
 fn from_passwords(url: &[u8]) -> bool {
@@ -136,11 +146,11 @@ fn read_open() -> Option<Clip> {
         }
         // The usual bitmap knows nothing of transparency.
         let png = RegisterClipboardFormatW(PNG);
-        if let Some(b) = has(png).then(|| bytes(png)).flatten().filter(|b| b.starts_with(b"\x89PNG\r\n\x1a\n")) {
+        if let Some(b) = has(png).then(|| bytes(png, MAX_PNG_BYTES)).flatten().filter(|b| b.starts_with(b"\x89PNG\r\n\x1a\n")) {
             return Some(Clip::Png(b));
         }
         if has(CF_DIB.0 as u32) {
-            return dib(&bytes(CF_DIB.0 as u32)?).map(Clip::Image);
+            return dib(&bytes(CF_DIB.0 as u32, MAX_DIB_BYTES)?).map(Clip::Image);
         }
         None
     }
@@ -171,7 +181,14 @@ fn dib(b: &[u8]) -> Option<Pixels> {
         }
         let h = std::ptr::read_unaligned(b.as_ptr() as *const BITMAPINFOHEADER);
         let (w, rows) = (h.biWidth, h.biHeight.unsigned_abs());
-        if h.biSize < 40 || w <= 0 || rows == 0 || w > 20_000 || rows > 20_000 || !matches!(h.biBitCount, 8 | 16 | 24 | 32) {
+        if h.biSize < 40
+            || w <= 0
+            || rows == 0
+            || w > 20_000
+            || rows > 20_000
+            || (w as u64).checked_mul(rows as u64).is_none_or(|p| p > MAX_DIB_PIXELS)
+            || !matches!(h.biBitCount, 8 | 16 | 24 | 32)
+        {
             return None;
         }
         let colors = if h.biBitCount <= 8 {
@@ -184,9 +201,10 @@ fn dib(b: &[u8]) -> Option<Pixels> {
             h.biClrUsed.min(256)
         };
         let masks = if h.biCompression == BI_BITFIELDS.0 && h.biSize == 40 { 12 } else { 0 };
-        let start = h.biSize as usize + masks + colors as usize * 4;
-        let stride = (w as usize * h.biBitCount as usize).div_ceil(32) * 4;
-        if b.len() < start + stride * rows as usize {
+        let start = (h.biSize as usize).checked_add(masks)?.checked_add((colors as usize).checked_mul(4)?)?;
+        let stride = (w as usize).checked_mul(h.biBitCount as usize)?.div_ceil(32).checked_mul(4)?;
+        let need = start.checked_add(stride.checked_mul(rows as usize)?)?;
+        if b.len() < need {
             return None;
         }
         let dc = GetDC(None);
@@ -217,11 +235,17 @@ fn put(format: u32, data: &[u8]) -> bool {
         let Ok(g) = GlobalAlloc(GMEM_MOVEABLE, data.len()) else { return false };
         let p = GlobalLock(g) as *mut u8;
         if p.is_null() {
+            let _ = GlobalFree(Some(g));
             return false;
         }
         std::ptr::copy_nonoverlapping(data.as_ptr(), p, data.len());
         let _ = GlobalUnlock(g);
-        SetClipboardData(format, Some(HANDLE(g.0))).is_ok()
+        if SetClipboardData(format, Some(HANDLE(g.0))).is_ok() {
+            true
+        } else {
+            let _ = GlobalFree(Some(g));
+            false
+        }
     }
 }
 pub fn write(owner: isize, c: &Clip) -> bool {

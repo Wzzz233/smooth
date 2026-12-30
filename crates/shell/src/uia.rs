@@ -103,6 +103,14 @@ pub fn decode(id: usize) -> Option<(Slot, Place)> {
 
 /// Copy what is shown now.
 pub fn publish(a: &App) {
+    if !listening() {
+        SNAPS.with_borrow_mut(|s| {
+            if !s.is_empty() {
+                s.clear();
+            }
+        });
+        return;
+    }
     let all = a.screens.iter().map(|s| {
         let mut out = Snap { origin: (s.m.x, s.m.y), ..Default::default() };
         let slots = [Slot::Menu, Slot::Sheet, Slot::Pop].into_iter().chain(s.bar.iter().map(|b| Slot::Bar(b.0)));
@@ -223,7 +231,7 @@ struct Root {
 }
 impl IRawElementProviderSimple_Impl for Root_Impl {
     fn ProviderOptions(&self) -> Result<ProviderOptions> {
-        Ok(ProviderOptions_ServerSideProvider | ProviderOptions_UseComThreading)
+        Ok(ProviderOptions_ServerSideProvider)
     }
     fn GetPatternProvider(&self, _: UIA_PATTERN_ID) -> Result<IUnknown> {
         nothing()
@@ -304,7 +312,7 @@ impl Item {
 }
 impl IRawElementProviderSimple_Impl for Item_Impl {
     fn ProviderOptions(&self) -> Result<ProviderOptions> {
-        Ok(ProviderOptions_ServerSideProvider | ProviderOptions_UseComThreading)
+        Ok(ProviderOptions_ServerSideProvider)
     }
     fn GetPatternProvider(&self, p: UIA_PATTERN_ID) -> Result<IUnknown> {
         let role = self.get(|n| n.role)?;

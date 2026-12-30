@@ -579,6 +579,13 @@ impl State {
         let b = &self.cfg.bar;
         b.all_screens && (b.apps_on == AppsOn::Own || b.apps_on == AppsOn::MainAndOwn && monitor != self.main)
     }
+    /// How many app buttons one screen shows.
+    pub fn task_count(&self, monitor: isize) -> usize {
+        if !self.own_only(monitor) {
+            return self.tasks.len();
+        }
+        self.tasks_on(monitor).len()
+    }
     /// The app buttons of one screen.
     pub fn tasks_on(&self, monitor: isize) -> Vec<Task> {
         if !self.own_only(monitor) {
@@ -649,6 +656,12 @@ impl State {
         // Without a time they are kept at midnight.
         let own = self.own.iter().filter(|e| minutes(e.start) != 0).map(|e| (e.start, e.title.as_str()));
         events.chain(own).filter(|e| (self.now - 300..=self.now + 3600).contains(&e.0)).min_by_key(|e| e.0)
+    }
+    /// How many events fall on one day, own ones included.
+    pub fn agenda_count(&self, day: Date) -> usize {
+        let (a, b) = (day.at(0), day.add(1).at(0));
+        self.events.iter().filter(|e| e.start < b && e.end.max(e.start + 1) > a).count()
+            + self.own.iter().filter(|e| e.start >= a && e.start < b).count()
     }
     /// Events of one day, own ones included, in order: start, end, title, place, index of an own event.
     pub fn agenda(&self, day: Date) -> Vec<(i64, i64, String, String, Option<usize>)> {
