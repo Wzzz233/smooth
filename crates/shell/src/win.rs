@@ -56,6 +56,8 @@ pub enum Ev {
     Visible(bool),
     Power,
     Explorer,
+    /// A screen reader asked for the UI Automation tree before a snapshot existed.
+    Uia,
     /// Explorer reported that appbar positions changed (`ABN_POSCHANGED`).
     Strip,
     /// The session ends; keep what must be kept.
@@ -248,8 +250,11 @@ unsafe extern "system" fn proc(h: HWND, m: u32, w: WPARAM, l: LPARAM) -> LRESULT
                 PBT_APMRESUMEAUTOMATIC => push(Ev::Resumed),
                 PBT_POWERSETTINGCHANGE if l.0 != 0 => {
                     let s = &*(l.0 as *const POWERBROADCAST_SETTING);
-                    if s.DataLength >= 1 && s.PowerSetting == windows::Win32::System::SystemServices::GUID_CONSOLE_DISPLAY_STATE {
-                        push(Ev::Visible(s.Data[0] != 0));
+                    if s.DataLength as usize >= size_of::<u32>()
+                        && s.PowerSetting == windows::Win32::System::SystemServices::GUID_CONSOLE_DISPLAY_STATE
+                    {
+                        let state = std::ptr::read_unaligned(s.Data.as_ptr() as *const u32);
+                        push(Ev::Visible(state != 0));
                     }
                 }
                 _ => push(Ev::Power),

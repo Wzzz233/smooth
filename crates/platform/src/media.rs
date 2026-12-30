@@ -227,7 +227,17 @@ pub fn start(post: Post<Option<Track>>, post_players: Post<Vec<Player>>) -> Send
     let (tx, rx) = channel();
     let own = tx.clone();
     crate::util::thread("media", move || {
-        let Ok(m) = Manager::RequestAsync().and_then(|a| a.join()) else { return };
+        let mut manager = None;
+        for wait in [0, 1000, 3000, 5000] {
+            if wait > 0 {
+                std::thread::sleep(std::time::Duration::from_millis(wait));
+            }
+            if let Ok(m) = Manager::RequestAsync().and_then(|a| a.join()) {
+                manager = Some(m);
+                break;
+            }
+        }
+        let Some(m) = manager else { return };
         let send = own.clone();
         let _ = m.CurrentSessionChanged(&TypedEventHandler::new(move |_, _| {
             let _ = send.send(Cmd::Sessions);

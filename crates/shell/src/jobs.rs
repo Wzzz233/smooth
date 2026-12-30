@@ -407,62 +407,83 @@ pub fn agents(link: &Link) {
 }
 /// Reads the limits the tools left on this computer, and whatever else the settings name.
 pub fn limits(link: &Link, cfg: &smooth_core::config::Ai) {
-    static BUSY: AtomicBool = AtomicBool::new(false);
-    static GEN: AtomicU64 = AtomicU64::new(0);
-    struct BusyGuard;
-    impl Drop for BusyGuard {
-        fn drop(&mut self) {
-            BUSY.store(false, SeqCst);
-        }
+    struct Queue {
+        running: bool,
+        pending: Option<(u64, Link, smooth_core::config::Ai)>,
     }
-    if BUSY.swap(true, SeqCst) {
-        return;
+    static GEN: AtomicU64 = AtomicU64::new(0);
+    static QUEUE: Mutex<Queue> = Mutex::new(Queue { running: false, pending: None });
+    struct RunGuard;
+    impl Drop for RunGuard {
+        fn drop(&mut self) {
+            QUEUE.lock().unwrap_or_else(|e| e.into_inner()).running = false;
+        }
     }
     let generation = GEN.fetch_add(1, SeqCst) + 1;
-    let (link, cfg) = (link.clone(), cfg.clone());
+    let mut current = {
+        let mut q = QUEUE.lock().unwrap_or_else(|e| e.into_inner());
+        if q.running {
+            q.pending = Some((generation, link.clone(), cfg.clone()));
+            return;
+        }
+        q.running = true;
+        (generation, link.clone(), cfg.clone())
+    };
     thread("limits", move || {
-        let _guard = BusyGuard;
-        let f = claude_file();
-        let app = claude_app_file();
-        let claude = app.is_some();
-        let mut all = vec![];
-        if cfg.claude {
-            all.extend(std::fs::read_to_string(&f).ok().and_then(|t| usage::claude(&t, age(&f)?)));
-            all.extend(app.and_then(claude_app));
-        }
-        let home = cfg.codex.then(codex_home).flatten();
-        let codex_since = home.as_ref().and_then(|p| age(&p.join("auth.json")));
-        if let Some(home) = &home {
-            all.extend(codex(home.join("sessions"), codex_since));
-        }
-        let files = t3_files();
-        let mut t3: Vec<Plan> = files.iter().flatten().filter_map(|f| usage::t3(&std::fs::read_to_string(f).ok()?)).collect();
-        // It reads all accounts together, so one that stayed behind was removed there.
-        let newest = t3.iter().map(|p| p.seen).max().unwrap_or(0);
-        t3.retain(|p| p.seen > newest - 86400);
-        let mut found = Found { codex_since, t3: files.map(|_| t3.len()), claude, own: vec![] };
-        if cfg.t3 {
-            all.extend(t3);
-        }
-        for s in &cfg.sources {
-            let own = match s.starts_with("https://") {
-                true => usage::own(&fetched(s), s, os::util::now()),
-                false => std::fs::read_to_string(s).map(|t| usage::own(&t, s, age(s.as_ref()).unwrap_or(0))).unwrap_or_default(),
-            };
-            found.own.push(own.len());
-            all.extend(own);
-        }
-        all = usage::merge(all);
-        // Claude and Codex first, accounts of one service together.
-        let maker: Vec<String> = all.iter().map(|p| p.maker.clone()).collect();
-        all.sort_by_key(|p| match p.id.as_str() {
-            "claude" => 0,
-            "codex" => 1,
-            _ => 2 + maker.iter().position(|m| *m == p.maker).unwrap_or(0),
-        });
-        // A slow custom source may have kept this worker alive across an account switch.
-        if generation == GEN.load(SeqCst) && home.as_ref().and_then(|p| age(&p.join("auth.json"))) == codex_since {
-            link.send(Msg::Limits(all, found));
+        let _guard = RunGuard;
+        loop {
+            let (generation, link, cfg) = current;
+            let f = claude_file();
+            let app = claude_app_file();
+            let claude = app.is_some();
+            let mut all = vec![];
+            if cfg.claude {
+                all.extend(std::fs::read_to_string(&f).ok().and_then(|t| usage::claude(&t, age(&f)?)));
+                all.extend(app.and_then(claude_app));
+            }
+            let home = cfg.codex.then(codex_home).flatten();
+            let codex_since = home.as_ref().and_then(|p| age(&p.join("auth.json")));
+            if let Some(home) = &home {
+                all.extend(codex(home.join("sessions"), codex_since));
+            }
+            let files = t3_files();
+            let mut t3: Vec<Plan> = files.iter().flatten().filter_map(|f| usage::t3(&std::fs::read_to_string(f).ok()?)).collect();
+            // It reads all accounts together, so one that stayed behind was removed there.
+            let newest = t3.iter().map(|p| p.seen).max().unwrap_or(0);
+            t3.retain(|p| p.seen > newest - 86400);
+            let mut found = Found { codex_since, t3: files.map(|_| t3.len()), claude, own: vec![] };
+            if cfg.t3 {
+                all.extend(t3);
+            }
+            for s in &cfg.sources {
+                let own = match s.starts_with("https://") {
+                    true => usage::own(&fetched(s), s, os::util::now()),
+                    false => std::fs::read_to_string(s).map(|t| usage::own(&t, s, age(s.as_ref()).unwrap_or(0))).unwrap_or_default(),
+                };
+                found.own.push(own.len());
+                all.extend(own);
+            }
+            all = usage::merge(all);
+            // Claude and Codex first, accounts of one service together.
+            let maker: Vec<String> = all.iter().map(|p| p.maker.clone()).collect();
+            all.sort_by_key(|p| match p.id.as_str() {
+                "claude" => 0,
+                "codex" => 1,
+                _ => 2 + maker.iter().position(|m| *m == p.maker).unwrap_or(0),
+            });
+            // A slow custom source may have kept this worker alive across an account switch or config change.
+            if generation == GEN.load(SeqCst) && home.as_ref().and_then(|p| age(&p.join("auth.json"))) == codex_since {
+                link.send(Msg::Limits(all, found));
+            }
+            let mut q = QUEUE.lock().unwrap_or_else(|e| e.into_inner());
+            match q.pending.take() {
+                Some(next) => current = next,
+                None => {
+                    q.running = false;
+                    std::mem::forget(_guard);
+                    break;
+                }
+            }
         }
     });
 }

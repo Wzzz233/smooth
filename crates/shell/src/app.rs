@@ -837,6 +837,7 @@ impl App {
             Ev::Drop(h, files, text) => self.dropped(h, files, text),
             Ev::Drag(h, at) => self.dragged(h, at),
             Ev::Ask(h, n, a) => self.asked(h, n, a),
+            Ev::Uia => crate::uia::publish_now(self),
             e => self.input(e),
         }
     }

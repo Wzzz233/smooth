@@ -6,7 +6,7 @@ use crate::Post;
 use std::cell::RefCell;
 use std::collections::HashMap;
 use std::ffi::c_void;
-use std::sync::atomic::{AtomicIsize, AtomicU64, Ordering::Relaxed};
+use std::sync::atomic::{AtomicIsize, AtomicU32, AtomicU64, Ordering::Relaxed};
 use std::sync::mpsc::{self, Sender};
 use std::sync::{Mutex, OnceLock};
 use std::time::{Duration, Instant};
@@ -14,6 +14,7 @@ use windows::core::*;
 use windows::Win32::Foundation::*;
 use windows::Win32::System::DataExchange::COPYDATASTRUCT;
 use windows::Win32::System::LibraryLoader::{GetModuleHandleW, GetProcAddress, LoadLibraryExW, LOAD_LIBRARY_SEARCH_SYSTEM32};
+use windows::Win32::System::Memory::{VirtualQuery, MEMORY_BASIC_INFORMATION, MEM_COMMIT, PAGE_EXECUTE_READWRITE, PAGE_EXECUTE_WRITECOPY, PAGE_READWRITE, PAGE_WRITECOPY};
 use windows::Win32::UI::Input::KeyboardAndMouse::GetDoubleClickTime;
 use windows::Win32::UI::Shell::*;
 use windows::Win32::UI::WindowsAndMessaging::*;
@@ -364,14 +365,28 @@ impl Host {
 thread_local!(static HOST: RefCell<Option<Host>> = const { RefCell::new(None) });
 static WINDOW: AtomicIsize = AtomicIsize::new(0);
 static EXPLORER: AtomicIsize = AtomicIsize::new(0);
+static EXPLORER_PID: AtomicU32 = AtomicU32::new(0);
+
+fn is_tray_class(h: HWND) -> bool {
+    let mut buf = [0u16; 32];
+    let n = unsafe { GetClassNameW(h, &mut buf) } as usize;
+    let name = String::from_utf16_lossy(&buf[..n]);
+    name == "Shell_TrayWnd" || name == "Shell_SecondaryTrayWnd"
+}
 
 fn explorer() -> Option<HWND> {
     let cached = EXPLORER.load(Relaxed);
-    if cached != 0 && cached != WINDOW.load(Relaxed) && unsafe { IsWindow(Some(hwnd(cached))).as_bool() } {
-        return Some(hwnd(cached));
+    let pid = EXPLORER_PID.load(Relaxed);
+    if cached != 0 && pid != 0 && cached != WINDOW.load(Relaxed) {
+        let h = hwnd(cached);
+        if unsafe { IsWindow(Some(h)).as_bool() } && window_pid(cached) == pid && is_tray_class(h) {
+            return Some(h);
+        }
     }
     let found = crate::taskbar::explorer_bars().into_iter().next();
-    EXPLORER.store(found.map_or(0, id), Relaxed);
+    let (fh, fpid) = found.map_or((0, 0), |h| (id(h), window_pid(id(h))));
+    EXPLORER.store(fh, Relaxed);
+    EXPLORER_PID.store(fpid, Relaxed);
     found
 }
 /// Explorer sends this to whichever window is called `Shell_TrayWnd` while it starts its taskbar.
@@ -461,7 +476,7 @@ unsafe fn forward_appbar(w: WPARAM, c: &COPYDATASTRUCT) -> LRESULT {
     } else {
         msg.data.hwnd as isize
     };
-    if sender != 0 && window_pid(sender) != msg.source_pid {
+    if sender == 0 || window_pid(sender) != msg.source_pid {
         return raw();
     }
     let (Some(eh), Some(sh)) = (explorer(), sh_shared()) else {
@@ -474,6 +489,16 @@ unsafe fn forward_appbar(w: WPARAM, c: &COPYDATASTRUCT) -> LRESULT {
     }
     let old = unsafe { (sh.lock)(msg.shared as *mut c_void, msg.source_pid) };
     if old.is_null() {
+        return raw();
+    }
+    let mut mbi = MEMORY_BASIC_INFORMATION::default();
+    let queried = unsafe { VirtualQuery(Some(old), &mut mbi, size_of::<MEMORY_BASIC_INFORMATION>()) };
+    let offset = (old as usize).saturating_sub(mbi.BaseAddress as usize);
+    let writable = matches!(mbi.Protect, PAGE_READWRITE | PAGE_EXECUTE_READWRITE | PAGE_WRITECOPY | PAGE_EXECUTE_WRITECOPY);
+    if queried == 0 || mbi.State != MEM_COMMIT || !writable || mbi.RegionSize.saturating_sub(offset) < size_of::<AppBarDataV2>() {
+        unsafe {
+            let _ = (sh.unlock)(old);
+        }
         return raw();
     }
     let new_h = unsafe { (sh.alloc)(old, size_of::<AppBarDataV2>() as u32, explorer_pid) };

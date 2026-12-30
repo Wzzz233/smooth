@@ -71,5 +71,29 @@
   - `smooth_platform`: `image::tests::checked_bgra_len_rejects_oversized_and_overflow`。
   - `smooth_platform`: `tray::tests::tray_icon_list_is_bounded`。
 - 执行结果：
-  - `cargo test --workspace`：全量通过（295 passed, 0 failed, 4 ignored）。
+  - `cargo test --workspace`：全量通过（308 passed, 0 failed, 4 ignored）。
   - `cargo clippy --workspace --all-targets`：0 warnings。
+
+---
+
+## 四、复审跟进修复（R1–R7）
+
+针对基于 `3e2eeb6..71779c3` 的只读复审意见，补齐了以下 7 项：
+
+1. **R1（UIA 后启动屏幕阅读器回归）**（`crates/shell/src/uia.rs`、`win.rs`、`app.rs`）
+   - 在 `uia.rs` 增加轻量 `WINDOWS` 集合记录活跃 input 窗口；`publish()` 在 `!listening()` 时仅同步 `WINDOWS` 并清空重快照。
+   - `answer()` 按 `WINDOWS` 判定并返回 `Root` 提供程序；若对应快照尚不存在，则推送 `Ev::Uia` + `win::nudge` 触发主循环立即调用 `uia::publish_now()` 构建快照，彻底解决后启动屏幕阅读器拿不到提供程序的问题。
+2. **R2（AppBar `sender == 0` 与共享块内存校验）**（`crates/platform/src/tray.rs`）
+   - `forward_appbar` 中 `sender == 0` 直接回退 `raw()`，不再跳过 PID 校验。
+   - `SHLockShared` 返回 `old` 后，通过 `VirtualQuery` 校验该区域为已提交（`MEM_COMMIT`）、可写保护且剩余长度 `>= size_of::<AppBarDataV2>()`，不满足则解锁并回退 `raw()`。
+3. **R3（`PBT_POWERSETTINGCHANGE` 按完整 DWORD 读取）**（`crates/shell/src/win.rs`）
+   - 将长度检查改为 `s.DataLength as usize >= size_of::<u32>()`，并使用 `read_unaligned` 读取完整 `u32`。
+4. **R4（`limits()` 忙碌时不丢失配置变更）**（`crates/shell/src/jobs.rs`）
+   - 用单锁 `Queue { running, pending }` + `GEN` 替代 `AtomicBool` 丢弃策略：在途时先递增 `GEN` 作废旧结果并将最新 `(link, cfg)` 存入 `pending`，工作线程结束前排空 `pending` 并以单锁原子收尾，无竞态窗口。
+5. **R5（`explorer()` 缓存防句柄复用）**（`crates/platform/src/tray.rs`）
+   - 同步缓存 Explorer `HWND` 与 `PID`，命中前校验 `IsWindow`、`window_pid` 一致及窗口类名为 `Shell_TrayWnd`/`Shell_SecondaryTrayWnd`。
+6. **R6（DIB 字节上限预留头部余量）**（`crates/platform/src/clipboard.rs`）
+   - `MAX_DIB_BYTES` 调整为 `MAX_DIB_PIXELS * 4 + 4096`，避免合法 36M 像素 DIB 因头部/调色板略超上限被拒。
+7. **R7（`media` 初始化失败退避重试）**（`crates/platform/src/media.rs`）
+   - `Manager::RequestAsync` 失败时按 `[0, 1000, 3000, 5000]` ms 退避重试，避免瞬时 WinRT 异常直接导致媒体控制永久失效。
+

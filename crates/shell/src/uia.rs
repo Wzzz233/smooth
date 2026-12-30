@@ -65,6 +65,7 @@ impl Snap {
 }
 
 thread_local! {
+    static WINDOWS: RefCell<std::collections::HashSet<isize>> = RefCell::default();
     static SNAPS: RefCell<HashMap<isize, Rc<Snap>>> = RefCell::default();
     /// What was chosen in a list last time, so that a change is said once.
     static CHOSEN: RefCell<String> = RefCell::default();
@@ -101,8 +102,12 @@ pub fn decode(id: usize) -> Option<(Slot, Place)> {
     Some((slot, if id >> 19 & 1 == 1 { Place::Body(n) } else { Place::Chrome(n) }))
 }
 
-/// Copy what is shown now.
+/// Copy what is shown now, only when a UIA client is listening.
 pub fn publish(a: &App) {
+    WINDOWS.with_borrow_mut(|w| {
+        w.clear();
+        w.extend(a.screens.iter().map(|s| s.input));
+    });
     if !listening() {
         SNAPS.with_borrow_mut(|s| {
             if !s.is_empty() {
@@ -111,6 +116,15 @@ pub fn publish(a: &App) {
         });
         return;
     }
+    publish_now(a);
+}
+
+/// Unconditionally build and publish the current UIA snapshot.
+pub fn publish_now(a: &App) {
+    WINDOWS.with_borrow_mut(|w| {
+        w.clear();
+        w.extend(a.screens.iter().map(|s| s.input));
+    });
     let all = a.screens.iter().map(|s| {
         let mut out = Snap { origin: (s.m.x, s.m.y), ..Default::default() };
         let slots = [Slot::Menu, Slot::Sheet, Slot::Pop].into_iter().chain(s.bar.iter().map(|b| Slot::Bar(b.0)));
@@ -192,7 +206,9 @@ pub fn focused(a: &App) {
 }
 /// The window is about to go.
 pub fn forget(win: isize) {
-    if SNAPS.with_borrow_mut(|s| s.remove(&win)).is_some() {
+    let known = WINDOWS.with_borrow_mut(|w| w.remove(&win));
+    let had = SNAPS.with_borrow_mut(|s| s.remove(&win)).is_some();
+    if known || had {
         unsafe {
             UiaReturnRawElementProvider(hwnd(win), WPARAM(0), LPARAM(0), None);
         }
@@ -201,8 +217,12 @@ pub fn forget(win: isize) {
 
 pub fn answer(h: HWND, w: WPARAM, l: LPARAM) -> Option<LRESULT> {
     let win = handle(h);
-    if l.0 as i32 != UiaRootObjectId || !SNAPS.with_borrow(|s| s.contains_key(&win)) {
+    if l.0 as i32 != UiaRootObjectId || !WINDOWS.with_borrow(|w| w.contains(&win)) {
         return None;
+    }
+    if !SNAPS.with_borrow(|s| s.contains_key(&win)) {
+        win::push(Ev::Uia);
+        win::nudge(win);
     }
     let root: IRawElementProviderSimple = Root { win }.into();
     Some(unsafe { UiaReturnRawElementProvider(h, w, l, &root) })

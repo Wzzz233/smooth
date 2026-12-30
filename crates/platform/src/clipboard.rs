@@ -61,8 +61,8 @@ const MOST_FILES: u32 = 2_000;
 /// Upper bounds on clipboard allocations before copying out of shared memory.
 const MAX_TEXT_BYTES: usize = LONGEST * 2 + 64;
 const MAX_PNG_BYTES: usize = 32 * 1024 * 1024;
-const MAX_DIB_BYTES: usize = 144 * 1024 * 1024;
 const MAX_DIB_PIXELS: u64 = 36 * 1024 * 1024;
+const MAX_DIB_BYTES: usize = MAX_DIB_PIXELS as usize * 4 + 4_096;
 const MAX_META_BYTES: usize = 4_096;
 /// The name under which programs leave a picture as a PNG file.
 const PNG: PCWSTR = w!("PNG");
