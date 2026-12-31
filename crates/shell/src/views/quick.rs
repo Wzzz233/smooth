@@ -12,7 +12,7 @@ const PAD: f32 = 16.0;
 const TRAY_COLS: usize = 8;
 
 fn tray(st: &State) -> Vec<usize> {
-    st.tray.iter().enumerate().filter(|(_, i)| i.available()).map(|(i, _)| i).collect()
+    st.tray.iter().enumerate().filter(|(_, i)| i.listed()).map(|(i, _)| i).collect()
 }
 
 fn tray_label(st: &State, i: usize) -> String {
@@ -37,6 +37,25 @@ pub(super) fn tray_icon(ui: &mut Ui, i: usize, q: Rect) {
 }
 fn brightness(st: &State, ctx: Ctx) -> Option<&smooth_platform::power::Screen> {
     st.screens.iter().find(|s| s.monitor == ctx.monitor)
+}
+
+#[test]
+fn background_tray_lists_hidden_icons_and_skips_blank_ones() {
+    let look = smooth_platform::util::SystemLook { dark: true, transparency: true, animations: true, h24: true, language: "en", accent: None };
+    let mut st = State::new(Default::default(), look);
+    let img = smooth_platform::image::Pixels { w: 1, h: 1, bgra: vec![1, 2, 3, 255] };
+    let mut hidden = smooth_platform::tray::Icon::default();
+    hidden.hwnd = 1;
+    hidden.image = Some(img.clone().into());
+    hidden.visibility = smooth_platform::tray::Visibility::AppHidden;
+    let mut overflow = smooth_platform::tray::Icon::default();
+    overflow.hwnd = 2;
+    overflow.image = Some(img.into());
+    overflow.visibility = smooth_platform::tray::Visibility::Overflow;
+    let mut blank = smooth_platform::tray::Icon::default();
+    blank.hwnd = 3;
+    st.tray.extend([hidden, overflow, blank]);
+    assert_eq!(tray(&st), vec![0, 1]);
 }
 
 #[test]

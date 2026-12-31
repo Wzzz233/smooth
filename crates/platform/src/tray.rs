@@ -1378,7 +1378,7 @@ mod tests {
         };
         let img = std::sync::Arc::new(Pixels { w: 1, h: 1, bgra: vec![255; 4] });
         let icon = Icon { hwnd: 2, image: Some(img.clone()), ..Default::default() };
-        assert_eq!(without_icon(1..=5, &[icon.clone()], owner), [3, 4]);
+        assert_eq!(without_icon(1..=5, std::slice::from_ref(&icon), owner), [3, 4]);
         // A hidden but listable icon still counts; a blank placeholder must not silence the ask.
         let hidden = Icon { hwnd: 2, visibility: Visibility::AppHidden, image: Some(img), ..Default::default() };
         assert_eq!(without_icon(1..=5, &[hidden], owner), [3, 4]);

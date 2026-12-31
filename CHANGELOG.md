@@ -24,6 +24,7 @@ those who use Smooth: what they will notice, in plain words.
   Password Manager in Chrome or Edge is not kept in the clipboard list.
 - Settings, to-dos and the clipboard list are no longer lost when another program holds their file while Smooth starts.
 - The bar goes back into place after the screen was off. We could not see this one for ourselves, so tell us if it still happens.
+- Icons of programs in the background, such as WeChat, stay in the background list after closing their window to the tray.
 
 ## 0.6.1
 
