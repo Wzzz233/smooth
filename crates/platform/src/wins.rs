@@ -197,6 +197,21 @@ pub fn all() -> Vec<HWND> {
     }
     all
 }
+/// Message-only windows, which `EnumWindows` does not reach. Some tray hosts live there.
+pub fn message_only() -> Vec<HWND> {
+    let mut out = Vec::new();
+    unsafe {
+        let mut last = None;
+        while let Ok(h) = FindWindowExW(Some(HWND_MESSAGE), last, None, None) {
+            out.push(h);
+            last = Some(h);
+            if out.len() >= 20_000 {
+                break;
+            }
+        }
+    }
+    out
+}
 pub fn pid(h: HWND) -> u32 {
     let mut p = 0;
     unsafe { GetWindowThreadProcessId(h, Some(&mut p)) };

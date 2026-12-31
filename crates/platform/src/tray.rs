@@ -466,10 +466,60 @@ impl Restart {
 }
 
 /// While Explorer's window is in front, icons go there and never reach us. Afterwards the programs without an
-/// icon here are asked again. Those that have one are left alone: they would take it away and add it again.
+/// icon here are asked again. Only icons that can actually be listed count as present: a blank placeholder
+/// must not silence the ask. Icons that are already here are refreshed separately after a raise.
 fn without_icon(windows: impl IntoIterator<Item = isize>, icons: &[Icon], pid: impl Fn(isize) -> u32) -> Vec<isize> {
-    let known: Vec<u32> = icons.iter().map(|i| pid(i.hwnd)).chain([std::process::id()]).collect();
+    let known: Vec<u32> = icons.iter().filter(|i| i.listed()).map(|i| pid(i.hwnd)).chain([std::process::id()]).collect();
     windows.into_iter().filter(|w| !known.contains(&pid(*w))).collect()
+}
+
+/// All windows that may own a tray icon, including message-only ones, without Explorer and ourselves.
+fn owners(
+    top: impl IntoIterator<Item = isize>,
+    message_only: impl IntoIterator<Item = isize>,
+    pid: impl Fn(isize) -> u32,
+    shell: u32,
+    ours: u32,
+) -> Vec<isize> {
+    let mut out = vec![];
+    for w in top.into_iter().chain(message_only) {
+        if out.contains(&w) {
+            continue;
+        }
+        let p = pid(w);
+        if p == 0 || p == shell || p == ours {
+            continue;
+        }
+        out.push(w);
+    }
+    out
+}
+
+/// After Smooth regained precedence from Explorer, ask missing owners and refresh known callbacks once.
+fn reask_after_raise(
+    pending: Vec<isize>,
+    missing: impl IntoIterator<Item = isize>,
+    known: impl IntoIterator<Item = isize>,
+    ours: u32,
+    explorer: u32,
+    pid: impl Fn(isize) -> u32,
+) -> Vec<isize> {
+    let mut out = pending;
+    let mut push = |w: isize| {
+        if !out.contains(&w) {
+            out.push(w);
+        }
+    };
+    for w in missing {
+        push(w);
+    }
+    for w in known {
+        let p = pid(w);
+        if p != 0 && p != ours && p != explorer {
+            push(w);
+        }
+    }
+    out
 }
 
 const SEED_COOLDOWN: Duration = Duration::from_millis(1500);
@@ -479,21 +529,42 @@ const WM_APP_SEEDED: u32 = WM_APP + 1;
 struct SeedGate {
     last_bar: isize,
     last_scan: Option<Instant>,
+    pending: bool,
 }
 
 impl SeedGate {
-    fn allow(&mut self, now: Instant, bar: isize, force: bool) -> bool {
-        let bar_changed = bar != 0 && bar != self.last_bar;
+    fn bar_changed(&self, bar: isize) -> bool {
+        bar != 0 && bar != self.last_bar
+    }
+
+    /// True when a scan may start now. Otherwise the request is remembered and coalesced into
+    /// one trailing scan, so a recovery request inside the cooldown is never silently lost.
+    fn request(&mut self, now: Instant, bar: isize, force: bool) -> bool {
         let cooled = self.last_scan.is_none_or(|t| now.saturating_duration_since(t) >= SEED_COOLDOWN);
-        if force || bar_changed || cooled {
+        if force || self.bar_changed(bar) || cooled {
             if bar != 0 {
                 self.last_bar = bar;
             }
             self.last_scan = Some(now);
+            self.pending = false;
             true
         } else {
+            self.pending = true;
             false
         }
+    }
+
+    /// True once when a pending trailing scan has cooled down.
+    fn take_due(&mut self, now: Instant) -> bool {
+        if !self.pending {
+            return false;
+        }
+        if self.last_scan.is_some_and(|t| now.saturating_duration_since(t) < SEED_COOLDOWN) {
+            return false;
+        }
+        self.pending = false;
+        self.last_scan = Some(now);
+        true
     }
 }
 
@@ -513,12 +584,25 @@ struct Host {
     seed_tx: Sender<SeedJob>,
 }
 impl Host {
-    fn request_seed(&mut self, target: HWND, bar: isize, force: bool) {
-        if !self.seed_gate.allow(Instant::now(), bar, force) {
-            return;
-        }
+    fn dispatch_seed(&mut self, target: HWND) {
         let generation = SEED_GEN.fetch_add(1, Relaxed) + 1;
         let _ = self.seed_tx.send(SeedJob { generation, target: id(target) });
+    }
+
+    fn request_seed(&mut self, target: HWND, bar: isize, force: bool) {
+        if self.seed_gate.request(Instant::now(), bar, force) {
+            self.dispatch_seed(target);
+        }
+    }
+
+    fn seed_bar_changed(&self, bar: isize) -> bool {
+        self.seed_gate.bar_changed(bar)
+    }
+
+    fn seed_tick(&mut self, target: HWND) {
+        if self.seed_gate.take_due(Instant::now()) {
+            self.dispatch_seed(target);
+        }
     }
 }
 thread_local!(static HOST: RefCell<Option<Host>> = const { RefCell::new(None) });
@@ -1043,15 +1127,16 @@ unsafe extern "system" fn proc(h: HWND, m: u32, w: WPARAM, l: LPARAM) -> LRESULT
                     host.icons.retain(|i| IsWindow(Some(hwnd(i.hwnd))).as_bool());
                     ask = host.restart.tick(bar, first == Some(h), &host.icons, window_pid);
                     if back {
-                        let more = without_icon(crate::wins::all().into_iter().map(id), &host.icons, window_pid);
-                        ask.extend(more.into_iter().filter(|w| !ask.contains(w)).collect::<Vec<_>>());
-                    }
-                    // One-shot seed when Explorer's taskbar window changes or restart settles.
-                    if bar != 0 && bar != host.seed_gate.last_bar {
+                        let all = owners(crate::wins::all().into_iter().map(id), crate::wins::message_only().into_iter().map(id), window_pid, window_pid(bar), std::process::id());
+                        let missing = without_icon(all, &host.icons, window_pid);
+                        ask = reask_after_raise(std::mem::take(&mut ask), missing, host.icons.iter().filter(|i| i.listed()).map(|i| i.hwnd), std::process::id(), window_pid(bar), window_pid);
+                        host.request_seed(h, bar, false);
+                    } else if host.seed_bar_changed(bar) {
                         host.request_seed(h, bar, true);
                     } else if !ask.is_empty() {
                         host.request_seed(h, bar, false);
                     }
+                    host.seed_tick(h);
                     (n != host.icons.len()).then(|| (host.post.clone(), host.icons.clone()))
                 });
                 if let Some((p, i)) = changed {
@@ -1291,9 +1376,43 @@ mod tests {
             3 | 4 => 8,
             _ => std::process::id(),
         };
-        let icon = Icon { hwnd: 2, ..Default::default() };
-        assert_eq!(without_icon(1..=5, &[icon], owner), [3, 4]);
+        let img = std::sync::Arc::new(Pixels { w: 1, h: 1, bgra: vec![255; 4] });
+        let icon = Icon { hwnd: 2, image: Some(img.clone()), ..Default::default() };
+        assert_eq!(without_icon(1..=5, &[icon.clone()], owner), [3, 4]);
+        // A hidden but listable icon still counts; a blank placeholder must not silence the ask.
+        let hidden = Icon { hwnd: 2, visibility: Visibility::AppHidden, image: Some(img), ..Default::default() };
+        assert_eq!(without_icon(1..=5, &[hidden], owner), [3, 4]);
+        let blank = Icon { hwnd: 2, ..Default::default() };
+        assert_eq!(without_icon(1..=5, &[blank], owner), [1, 2, 3, 4]);
         assert_eq!(without_icon(1..=5, &[], owner), [1, 2, 3, 4]);
+    }
+    #[test]
+    fn message_only_owners_are_merged_deduped_and_exclude_shell_and_self() {
+        let pid = |h: isize| match h {
+            1 | 2 => 7,
+            3 => 8,
+            4 => 9,
+            5 => 10,
+            _ => 0,
+        };
+        let own = 9;
+        let shell = 10;
+        assert_eq!(owners([1, 2, 3, 4], [2, 5, 6], pid, shell, own), [1, 2, 3]);
+        assert!(owners([], [], pid, shell, own).is_empty());
+    }
+    #[test]
+    fn raising_after_explorer_reasks_known_callbacks_without_duplicates() {
+        let own = 100;
+        let explorer = 200;
+        let pid = |h: isize| match h {
+            42 | 43 => 7,
+            50 => 8,
+            60 => own,
+            70 => explorer,
+            _ => 0,
+        };
+        let ask = reask_after_raise(vec![43, 10], [10, 50], [42, 42, 43, 60, 70, 99], own, explorer, pid);
+        assert_eq!(ask, [43, 10, 50, 42], "known callbacks are added once, own/explorer/unknown skipped");
     }
     #[test]
     fn skip_normal_deletes_returned_icons_and_reused_windows() {
@@ -1410,11 +1529,14 @@ mod tests {
     fn seed_gate_debounces_and_fires_on_bar_change() {
         let mut g = SeedGate::default();
         let t0 = Instant::now();
-        assert!(g.allow(t0, 100, true));
-        assert!(!g.allow(t0 + Duration::from_millis(200), 100, false), "debounced inside cooldown");
-        assert!(g.allow(t0 + Duration::from_millis(200), 200, false), "Explorer taskbar handle changed");
-        assert!(!g.allow(t0 + Duration::from_millis(500), 200, false));
-        assert!(g.allow(t0 + SEED_COOLDOWN + Duration::from_millis(200), 200, false), "cooldown elapsed");
+        assert!(g.request(t0, 100, true));
+        assert!(!g.request(t0 + Duration::from_millis(200), 100, false), "debounced inside cooldown");
+        assert!(!g.take_due(t0 + Duration::from_millis(300)), "trailing scan waits for cooldown");
+        assert!(g.request(t0 + Duration::from_millis(200), 200, false), "Explorer taskbar handle changed");
+        assert!(!g.request(t0 + Duration::from_millis(500), 200, false));
+        assert!(g.take_due(t0 + SEED_COOLDOWN + Duration::from_millis(600)), "trailing scan fires once");
+        assert!(!g.take_due(t0 + SEED_COOLDOWN + Duration::from_millis(700)), "only once");
+        assert!(g.request(t0 + SEED_COOLDOWN * 2 + Duration::from_millis(1000), 200, false), "cooldown elapsed");
     }
     #[test]
     fn tray_icon_list_is_bounded() {
