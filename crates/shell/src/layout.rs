@@ -131,9 +131,9 @@ mod tests {
         st.tray.push(icon);
         let shown = islands(&st, &sh, &mut ctx, None);
         assert!(shown.iter().any(|(i, r)| *i == Island::Tray && r.w > 0.0));
-        st.tray[0].hidden = true;
+        st.tray[0].visibility = smooth_platform::tray::Visibility::AppHidden;
         assert_eq!(islands(&st, &sh, &mut ctx, None), original);
-        st.tray[0].hidden = false;
+        st.tray[0].visibility = smooth_platform::tray::Visibility::Visible;
         assert_eq!(islands(&st, &sh, &mut ctx, None), shown);
         for i in 2..=30 {
             let mut other = st.tray[0].clone();

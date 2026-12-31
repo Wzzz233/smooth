@@ -19,6 +19,16 @@ use windows::Win32::UI::Input::KeyboardAndMouse::GetDoubleClickTime;
 use windows::Win32::UI::Shell::*;
 use windows::Win32::UI::WindowsAndMessaging::*;
 
+/// Why an icon is not on the taskbar. `AppHidden` is what the program asked for with
+/// `NIS_HIDDEN`; `Overflow` is only Explorer's overflow layout, never the program's wish.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub enum Visibility {
+    #[default]
+    Visible,
+    AppHidden,
+    Overflow,
+}
+
 #[derive(Clone, Debug, Default, PartialEq)]
 pub struct Icon {
     pub hwnd: isize,
@@ -32,14 +42,21 @@ pub struct Icon {
     seeded: bool,
     pub tip: String,
     pub image: Option<std::sync::Arc<Pixels>>,
-    pub hidden: bool,
+    pub visibility: Visibility,
     callback: u32,
     version: u32,
 }
 
 impl Icon {
+    /// Icons shown in the background area and the pin chooser. Hiding by the program or by
+    /// Explorer's overflow does not remove a background app from where users look for it.
+    pub fn listed(&self) -> bool {
+        !self.of_windows() && self.image.is_some()
+    }
+
+    /// Icons that may stand on the pinned bar. Only the program itself can hide one there.
     pub fn available(&self) -> bool {
-        !self.hidden && !self.of_windows() && self.image.is_some()
+        self.visibility != Visibility::AppHidden && !self.of_windows() && self.image.is_some()
     }
 
     /// Volume, network, battery and notifications, which Windows itself puts there.
@@ -65,7 +82,7 @@ impl Icon {
         if guid != 0 {
             self.guid == guid
         } else {
-            self.hwnd == hwnd && self.uid == uid
+            self.guid == 0 && self.hwnd == hwnd && self.uid == uid
         }
     }
 }
@@ -185,36 +202,169 @@ const MODIFY: u32 = 1;
 const DELETE: u32 = 2;
 const SETVERSION: u32 = 4;
 
+const MAX_ICONS: usize = 256;
+
+/// Last picture and metadata of icons that were removed, in case the same icon comes back
+/// without them (WeChat and WeCom delete and re-add their icon briefly around window changes).
+#[derive(Default)]
+struct RetiredCache {
+    entries: Vec<Retired>,
+}
+struct Retired {
+    pin_key: String,
+    image: Option<std::sync::Arc<Pixels>>,
+    tip: String,
+    callback: u32,
+    version: u32,
+}
+const RETIRED_MAX: usize = 64;
+impl RetiredCache {
+    fn remember(&mut self, icon: &Icon) {
+        if icon.image.is_none() && icon.tip.is_empty() && icon.callback == 0 && icon.version == 0 {
+            return;
+        }
+        self.entries.retain(|e| e.pin_key != icon.pin_key);
+        if self.entries.len() >= RETIRED_MAX {
+            self.entries.remove(0);
+        }
+        self.entries.push(Retired { pin_key: icon.pin_key.clone(), image: icon.image.clone(), tip: icon.tip.clone(), callback: icon.callback, version: icon.version });
+    }
+
+    /// Fill only empty fields; live values always win.
+    fn restore(&self, icon: &mut Icon) -> bool {
+        let Some(old) = self.entries.iter().rev().find(|e| e.pin_key == icon.pin_key) else { return false };
+        let mut changed = false;
+        if icon.image.is_none() && old.image.is_some() {
+            icon.image = old.image.clone();
+            changed = true;
+        }
+        if icon.tip.is_empty() && !old.tip.is_empty() {
+            icon.tip = old.tip.clone();
+            changed = true;
+        }
+        if icon.callback == 0 && old.callback != 0 {
+            icon.callback = old.callback;
+            changed = true;
+        }
+        if icon.version == 0 && old.version != 0 {
+            icon.version = old.version;
+            changed = true;
+        }
+        changed
+    }
+}
+
+/// `NIM_SETVERSION` can arrive before `NIM_ADD`. Keep it so the icon still speaks version 4.
+#[derive(Default)]
+struct PendingVersions {
+    entries: Vec<PendingVersion>,
+}
+struct PendingVersion {
+    guid: u128,
+    hwnd: isize,
+    uid: u32,
+    version: u32,
+}
+const PENDING_VERSIONS_MAX: usize = 64;
+impl PendingVersions {
+    fn remember(&mut self, r: &Request) {
+        let same = |e: &PendingVersion| {
+            if r.guid != 0 {
+                e.guid == r.guid
+            } else {
+                e.guid == 0 && e.hwnd == r.hwnd && e.uid == r.uid
+            }
+        };
+        if let Some(e) = self.entries.iter_mut().find(|e| same(e)) {
+            e.version = r.version;
+            return;
+        }
+        if self.entries.len() >= PENDING_VERSIONS_MAX {
+            self.entries.remove(0);
+        }
+        self.entries.push(PendingVersion { guid: if r.flags & NIF_GUID.0 != 0 && r.guid != 0 { r.guid } else { 0 }, hwnd: r.hwnd, uid: r.uid, version: r.version });
+    }
+
+    fn take(&mut self, icon: &Icon) -> Option<u32> {
+        let at = self.entries.iter().position(|e| {
+            if e.guid != 0 {
+                e.guid == icon.guid
+            } else {
+                icon.guid == 0 && e.hwnd == icon.hwnd && e.uid == icon.uid
+            }
+        })?;
+        Some(self.entries.remove(at).version)
+    }
+}
+
+#[derive(Default)]
+struct IconLedger {
+    retired: RetiredCache,
+    versions: PendingVersions,
+}
+
+/// An icon still without a picture after its request; ask its window outside the host borrow.
+#[derive(Debug, Clone, PartialEq, Eq)]
+struct FallbackIcon {
+    pin_key: String,
+    hwnd: isize,
+}
+
+#[derive(Debug, Default, PartialEq)]
+struct Applied {
+    changed: bool,
+    fallback: Option<FallbackIcon>,
+}
+
+fn adoptable(r: &Request) -> bool {
+    r.what == MODIFY && r.hwnd != 0 && r.flags & (NIF_MESSAGE.0 | NIF_ICON.0) == (NIF_MESSAGE.0 | NIF_ICON.0)
+}
+
 /// Apply a request. Returns whether the list changed, or `None` if there was no such icon.
-fn apply(list: &mut Vec<Icon>, r: &Request, image: impl Fn(isize) -> Option<Pixels>, removed: impl FnOnce(Icon)) -> Option<bool> {
+fn apply(
+    list: &mut Vec<Icon>,
+    r: &Request,
+    image: impl Fn(isize) -> Option<Pixels>,
+    ledger: &mut IconLedger,
+    removed: impl FnOnce(Icon),
+) -> Option<Applied> {
     let by_guid = r.flags & NIF_GUID.0 != 0 && r.guid != 0;
     let guid = if by_guid { r.guid } else { 0 };
     let at =
-        list.iter().position(|i| i.matches(guid, r.hwnd, r.uid)).or_else(|| (by_guid && r.hwnd != 0).then(|| list.iter().position(|i| i.guid == 0 && i.hwnd == r.hwnd && i.uid == r.uid)).flatten());
+        list.iter().position(|i| i.matches(guid, r.hwnd, r.uid)).or_else(|| (by_guid && r.hwnd != 0).then(|| list.iter().position(|i| i.seeded && i.guid == 0 && i.hwnd == r.hwnd && i.uid == r.uid)).flatten());
     match r.what {
         DELETE => at.map(|i| {
-            removed(list.remove(i));
-            true
+            let old = list.remove(i);
+            ledger.retired.remember(&old);
+            removed(old);
+            Applied { changed: true, fallback: None }
         }),
-        SETVERSION => at.map(|i| {
-            let o = &mut list[i];
-            if by_guid {
-                bind_guid(o, r, guid);
+        SETVERSION => match at {
+            Some(i) => {
+                let o = &mut list[i];
+                if by_guid {
+                    bind_guid(o, r, guid);
+                }
+                if r.hwnd != 0 {
+                    (o.hwnd, o.uid) = (r.hwnd, r.uid);
+                }
+                let _ = ledger.versions.take(o);
+                o.version = r.version;
+                Some(Applied::default())
             }
-            if r.hwnd != 0 {
-                (o.hwnd, o.uid) = (r.hwnd, r.uid);
+            None => {
+                ledger.versions.remember(r);
+                None
             }
-            o.version = r.version;
-            false
-        }),
+        },
         ADD | MODIFY => {
-            const MAX_ICONS: usize = 256;
-            if r.what == MODIFY && at.is_none() {
+            if r.what == MODIFY && at.is_none() && !adoptable(r) {
                 return None;
             }
             if at.is_none() && list.len() >= MAX_ICONS {
                 return None;
             }
+            let created = at.is_none();
             let i = at.unwrap_or_else(|| {
                 list.push(Icon { hwnd: r.hwnd, uid: r.uid, guid, pin_key: pin_key(r, by_guid), ..Default::default() });
                 list.len() - 1
@@ -236,7 +386,8 @@ fn apply(list: &mut Vec<Icon>, r: &Request, image: impl Fn(isize) -> Option<Pixe
             if r.flags & NIF_TIP.0 != 0 {
                 o.tip = r.tip.clone();
             }
-            if r.flags & NIF_ICON.0 != 0 {
+            if r.flags & NIF_ICON.0 != 0 && r.hicon != 0 {
+                // No picture is one half of blinking, or a re-add without one: keep what we had.
                 if let Some(p) = image(r.hicon) {
                     if o.image.as_deref() != Some(&p) {
                         o.image = Some(p.into());
@@ -244,11 +395,18 @@ fn apply(list: &mut Vec<Icon>, r: &Request, image: impl Fn(isize) -> Option<Pixe
                 }
             }
             if r.flags & NIF_STATE.0 != 0 && r.mask & NIS_HIDDEN.0 != 0 {
-                o.hidden = r.state & NIS_HIDDEN.0 != 0;
+                o.visibility = if r.state & NIS_HIDDEN.0 != 0 { Visibility::AppHidden } else { Visibility::Visible };
             }
-            Some(before != list[i] || at.is_none())
+            ledger.retired.restore(o);
+            if o.version == 0 {
+                if let Some(v) = ledger.versions.take(o) {
+                    o.version = v;
+                }
+            }
+            let fallback = (o.image.is_none() && r.flags & NIF_ICON.0 != 0 && o.hwnd != 0).then(|| FallbackIcon { pin_key: o.pin_key.clone(), hwnd: o.hwnd });
+            Some(Applied { changed: before != list[i] || created, fallback })
         }
-        _ => Some(false),
+        _ => Some(Applied::default()),
     }
 }
 
@@ -348,6 +506,7 @@ static SEED_GEN: AtomicU64 = AtomicU64::new(0);
 static SEEDED: Mutex<Option<(u64, Vec<Icon>)>> = Mutex::new(None);
 struct Host {
     icons: Vec<Icon>,
+    ledger: IconLedger,
     post: Post<Event>,
     restart: Restart,
     seed_gate: SeedGate,
@@ -685,7 +844,7 @@ fn read_explorer_toolbar(tb: HWND, exe_cache: &mut HashMap<u32, Option<String>>)
                 seeded: true,
                 tip,
                 image: img,
-                hidden: btn.fs_state & TBSTATE_HIDDEN_FLAG != 0,
+                visibility: if btn.fs_state & TBSTATE_HIDDEN_FLAG != 0 { Visibility::Overflow } else { Visibility::Visible },
                 callback: td.callback,
                 version: 0,
             });
@@ -705,7 +864,7 @@ fn read_explorer_toolbar(_tb: HWND, _exe_cache: &mut HashMap<u32, Option<String>
 fn dedup_seeded(out: &mut Vec<Icon>, icon: Icon) {
     if let Some(existing) = out.iter_mut().find(|e| e.hwnd == icon.hwnd && e.uid == icon.uid) {
         // An icon visible in either toolbar (main or overflow) must stay visible.
-        existing.hidden &= icon.hidden;
+        existing.visibility = if existing.visibility == Visibility::Visible || icon.visibility == Visibility::Visible { Visibility::Visible } else { Visibility::Overflow };
         if existing.image.is_none() && icon.image.is_some() {
             existing.image = icon.image;
         }
@@ -764,8 +923,8 @@ fn merge_seeded(list: &mut Vec<Icon>, seeded: Vec<Icon>) -> bool {
                 existing.callback = icon.callback;
             }
             if existing.seeded {
-                if existing.hidden != icon.hidden {
-                    existing.hidden = icon.hidden;
+                if existing.visibility != icon.visibility {
+                    existing.visibility = icon.visibility;
                     changed = true;
                 }
                 if icon.image.is_some() && existing.image.as_deref() != icon.image.as_deref() {
@@ -776,6 +935,11 @@ fn merge_seeded(list: &mut Vec<Icon>, seeded: Vec<Icon>) -> bool {
                     existing.tip = icon.tip;
                     changed = true;
                 }
+            } else if existing.visibility == Visibility::AppHidden && icon.visibility == Visibility::Visible {
+                // The program's unhide (or re-add) was missed while Explorer was in front.
+                // Explorer showing the icon now repairs the stale live hidden state.
+                existing.visibility = Visibility::Visible;
+                changed = true;
             }
         } else {
             list.push(icon);
@@ -804,17 +968,23 @@ unsafe extern "system" fn proc(h: HWND, m: u32, w: WPARAM, l: LPARAM) -> LRESULT
                 let Some(r) = parse(bytes) else { return through };
                 let mut ok = through;
                 let mut events = vec![];
+                let mut fallback = None;
                 HOST.with_borrow_mut(|host| {
                     let Some(host) = host else { return };
-                    match apply(&mut host.icons, &r, |i| image::from_hicon(HICON(i as _)), |i| host.restart.remember(&i, window_pid)) {
-                        Some(changed) => {
+                    let result = {
+                        let Host { icons, ledger, restart, .. } = &mut *host;
+                        apply(icons, &r, |i| image::from_hicon(HICON(i as _)), ledger, |i| restart.remember(&i, window_pid))
+                    };
+                    match result {
+                        Some(a) => {
                             ok = LRESULT(1);
-                            if changed {
+                            fallback = a.fallback;
+                            if a.changed {
                                 events.push((host.post.clone(), Event::Icons(host.icons.clone())));
                             }
                         }
                         None => {
-                            ok = LRESULT(0);
+                            // Explorer's answer stays: an unknown icon must not be told FALSE.
                             if matches!(r.what, MODIFY | DELETE | SETVERSION) {
                                 host.request_seed(h, 0, false);
                             }
@@ -824,6 +994,19 @@ unsafe extern "system" fn proc(h: HWND, m: u32, w: WPARAM, l: LPARAM) -> LRESULT
                         events.push((host.post.clone(), Event::Balloon { hwnd: r.hwnd, title: r.title.clone(), body: r.info.clone() }));
                     }
                 });
+                if let Some(fb) = fallback {
+                    if let Some(p) = crate::wins::icon(fb.hwnd) {
+                        let found = HOST.with_borrow_mut(|host| {
+                            let host = host.as_mut()?;
+                            let icon = host.icons.iter_mut().find(|i| i.pin_key == fb.pin_key && i.image.is_none())?;
+                            icon.image = Some(std::sync::Arc::new(p));
+                            Some((host.post.clone(), host.icons.clone()))
+                        });
+                        if let Some((p, icons)) = found {
+                            p(Event::Icons(icons));
+                        }
+                    }
+                }
                 for (p, e) in events {
                     p(e);
                 }
@@ -918,7 +1101,7 @@ pub fn start(post: Post<Event>) {
                 }
             }
         });
-        HOST.set(Some(Host { icons: vec![], post, restart: Restart::default(), seed_gate: SeedGate::default(), seed_tx }));
+        HOST.set(Some(Host { icons: vec![], ledger: IconLedger::default(), post, restart: Restart::default(), seed_gate: SeedGate::default(), seed_tx }));
         let Ok(h) = CreateWindowExW(WS_EX_TOPMOST | WS_EX_TOOLWINDOW | WS_EX_NOACTIVATE, w!("Shell_TrayWnd"), None, WS_POPUP, 0, 0, 0, 0, None, None, Some(hi.into()), None) else { return };
         // Programs look for the notification area inside.
         let _ = CreateWindowExW(Default::default(), w!("Static"), None, WS_CHILD, 0, 0, 0, 0, Some(h), None, Some(hi.into()), None);
@@ -1036,10 +1219,17 @@ mod tests {
         }
         b
     }
+    fn changed(o: Option<Applied>) -> Option<bool> {
+        o.map(|a| a.changed)
+    }
+    fn go(list: &mut Vec<Icon>, r: &Request, image: impl Fn(isize) -> Option<Pixels>, ledger: &mut IconLedger, removed: impl FnOnce(Icon)) -> Option<bool> {
+        changed(apply(list, r, image, ledger, removed))
+    }
     #[test]
     fn life_of_an_icon() {
         let mut l = vec![];
-        let go = |l: &mut Vec<Icon>, b: Vec<u8>| apply(l, &parse(&b).unwrap(), |_| None, drop);
+        let mut ledger = IconLedger::default();
+        let mut go = |l: &mut Vec<Icon>, b: Vec<u8>| changed(apply(l, &parse(&b).unwrap(), |_| None, &mut ledger, drop));
         assert_eq!(go(&mut l, wire(MODIFY, 7, 5, "x")), None, "changing an unknown icon fails");
         assert_eq!(go(&mut l, wire(ADD, 7, 5, "Zażółć")), Some(true));
         assert_eq!((l[0].tip.as_str(), l[0].hwnd, l[0].callback), ("Zażółć", -256, 1234));
@@ -1060,11 +1250,12 @@ mod tests {
             b
         };
         let mut l = vec![];
-        let go = |l: &mut Vec<Icon>, b: Vec<u8>| apply(l, &parse(&b).unwrap(), |_| None, drop);
+        let mut ledger = IconLedger::default();
+        let mut go = |l: &mut Vec<Icon>, b: Vec<u8>| changed(apply(l, &parse(&b).unwrap(), |_| None, &mut ledger, drop));
         assert_eq!(go(&mut l, named(ADD, 67296, NIS_HIDDEN.0)), Some(true));
         let key = l[0].pin_key.clone();
         assert_eq!(go(&mut l, named(MODIFY, 0, 0)), Some(true), "it comes out of hiding");
-        assert_eq!((l.len(), l[0].hwnd, l[0].hidden), (1, 67296, false));
+        assert_eq!((l.len(), l[0].hwnd, l[0].visibility), (1, 67296, Visibility::Visible));
         go(&mut l, named(DELETE, 67296, 0));
         go(&mut l, named(ADD, 72951, 0));
         assert_eq!(l[0].pin_key, key);
@@ -1079,7 +1270,8 @@ mod tests {
         delete.hwnd = 0;
         delete.guid = 123;
         // The old bar is gone, but we haven't had a timer tick yet.
-        assert_eq!(apply(&mut list, &delete, |_| None, |i| restart.remember(&i, owner)), Some(true));
+        let mut ledger = IconLedger::default();
+        assert_eq!(go(&mut list, &delete, |_| None, &mut ledger, |i| restart.remember(&i, owner)), Some(true));
         assert!(list.is_empty());
         assert_eq!(restart.removed.len(), 1);
         assert!(restart.tick(0, true, &list, owner).is_empty());
@@ -1173,8 +1365,9 @@ mod tests {
             put(936, 0xABCD_1234);
             parse(&b).unwrap()
         };
+        let mut ledger = IconLedger::default();
         // SETVERSION attaches GUID while preserving the prior seeded key.
-        assert_eq!(apply(&mut list, &req(SETVERSION, 0, 4), |_| None, drop), Some(false));
+        assert_eq!(go(&mut list, &req(SETVERSION, 0, 4), |_| None, &mut ledger, drop), Some(false));
         assert_eq!((list[0].guid, list[0].version), (0xABCD_1234, 4));
         assert!(list[0].matches_pin("app:chat:7"));
         assert!(list[0].matches_pin(&list[0].pin_key));
@@ -1183,30 +1376,34 @@ mod tests {
         // Follow-up MODIFY without hwnd now matches by bound GUID.
         let mut no_hwnd = req(MODIFY, NIF_TIP.0, 0);
         no_hwnd.hwnd = 0;
-        assert_eq!(apply(&mut list, &no_hwnd, |_| None, drop), Some(true));
+        assert_eq!(go(&mut list, &no_hwnd, |_| None, &mut ledger, drop), Some(true));
         assert_eq!(list[0].tip, "Chat 2");
         assert!(!list[0].seeded);
         // DELETE with GUID and hwnd removes the icon cleanly.
-        assert_eq!(apply(&mut list, &req(DELETE, 0, 0), |_| None, drop), Some(true));
+        assert_eq!(go(&mut list, &req(DELETE, 0, 0), |_| None, &mut ledger, drop), Some(true));
         assert!(list.is_empty());
     }
     #[test]
     fn dedup_and_merge_seeded_fill_missing_and_prefer_visible() {
         let img = std::sync::Arc::new(Pixels { w: 1, h: 1, bgra: vec![1, 2, 3, 4] });
         let mut deduped = vec![];
-        dedup_seeded(&mut deduped, Icon { hwnd: 10, uid: 1, seeded: true, hidden: true, ..Default::default() });
-        dedup_seeded(&mut deduped, Icon { hwnd: 10, uid: 1, seeded: true, hidden: false, tip: "App".into(), image: Some(img.clone()), callback: 99, ..Default::default() });
+        dedup_seeded(&mut deduped, Icon { hwnd: 10, uid: 1, seeded: true, visibility: Visibility::Overflow, ..Default::default() });
+        dedup_seeded(&mut deduped, Icon { hwnd: 10, uid: 1, seeded: true, visibility: Visibility::Visible, tip: "App".into(), image: Some(img.clone()), callback: 99, ..Default::default() });
         assert_eq!(deduped.len(), 1);
-        assert!(!deduped[0].hidden);
+        assert_eq!(deduped[0].visibility, Visibility::Visible);
         assert_eq!((deduped[0].tip.as_str(), deduped[0].callback, deduped[0].image.is_some()), ("App", 99, true));
 
         // merge_seeded fills missing fields on live icons without clobbering existing live state.
-        let mut live = vec![Icon { hwnd: 10, uid: 1, seeded: false, hidden: true, tip: String::new(), image: None, callback: 0, ..Default::default() }];
-        assert!(merge_seeded(&mut live, vec![Icon { hwnd: 10, uid: 1, seeded: true, hidden: false, tip: "App".into(), image: Some(img.clone()), callback: 77, ..Default::default() }]));
-        assert!(live[0].hidden, "live hidden flag stays authoritative");
+        // A stale live AppHidden is repaired when Explorer currently shows the icon; an Overflow
+        // snapshot cannot tell hidden-by-app from hidden-by-overflow and leaves it alone.
+        let mut live = vec![Icon { hwnd: 10, uid: 1, seeded: false, visibility: Visibility::AppHidden, tip: String::new(), image: None, callback: 0, ..Default::default() }];
+        assert!(merge_seeded(&mut live, vec![Icon { hwnd: 10, uid: 1, seeded: true, visibility: Visibility::Overflow, tip: "App".into(), image: Some(img.clone()), callback: 77, ..Default::default() }]));
+        assert_eq!(live[0].visibility, Visibility::AppHidden, "overflow does not clear app hidden");
         assert_eq!((live[0].tip.as_str(), live[0].callback, live[0].image.is_some()), ("App", 77, true));
+        assert!(merge_seeded(&mut live, vec![Icon { hwnd: 10, uid: 1, seeded: true, visibility: Visibility::Visible, tip: "App".into(), image: Some(img.clone()), callback: 77, ..Default::default() }]));
+        assert_eq!(live[0].visibility, Visibility::Visible, "explorer showing it repairs a stale live hidden flag");
         // Second identical seed changes nothing.
-        assert!(!merge_seeded(&mut live, vec![Icon { hwnd: 10, uid: 1, seeded: true, hidden: false, tip: "Other".into(), image: Some(img), callback: 88, ..Default::default() }]));
+        assert!(!merge_seeded(&mut live, vec![Icon { hwnd: 10, uid: 1, seeded: true, visibility: Visibility::Visible, tip: "Other".into(), image: Some(img), callback: 88, ..Default::default() }]));
         assert_eq!((live[0].tip.as_str(), live[0].callback), ("App", 77));
     }
     #[test]
@@ -1222,14 +1419,15 @@ mod tests {
     #[test]
     fn tray_icon_list_is_bounded() {
         let mut list = vec![];
+        let mut ledger = IconLedger::default();
         for uid in 0..300u32 {
             let r = parse(&wire(ADD, uid, 0, "")).unwrap();
-            let got = apply(&mut list, &r, |_| None, |_| {});
+            let got = apply(&mut list, &r, |_| None, &mut ledger, |_| {});
             assert_eq!(got.is_some(), uid < 256);
         }
         assert_eq!(list.len(), 256);
         let modify = parse(&wire(MODIFY, 0, NIF_TIP.0, "updated")).unwrap();
-        assert_eq!(apply(&mut list, &modify, |_| None, |_| {}), Some(true));
+        assert_eq!(go(&mut list, &modify, |_| None, &mut ledger, |_| {}), Some(true));
         assert_eq!(list[0].tip, "updated");
     }
     #[cfg(target_pointer_width = "64")]
@@ -1247,12 +1445,159 @@ mod tests {
         assert_eq!(std::mem::offset_of!(ExplorerTrayData, hicon), 24);
     }
     #[test]
+    fn listed_ignores_app_hidden_but_available_does_not() {
+        let img = std::sync::Arc::new(Pixels { w: 1, h: 1, bgra: vec![1, 2, 3, 255] });
+        let mut icon = Icon { hwnd: 10, uid: 1, image: Some(img), ..Default::default() };
+        assert!(icon.listed() && icon.available());
+        icon.visibility = Visibility::AppHidden;
+        assert!(icon.listed(), "background area still lists a program-hidden icon");
+        assert!(!icon.available(), "pinned bar respects app hidden");
+        icon.visibility = Visibility::Overflow;
+        assert!(icon.listed() && icon.available(), "explorer overflow is not app intent");
+        icon.image = None;
+        assert!(!icon.listed() && !icon.available());
+    }
+    #[test]
+    fn overflow_from_explorer_never_hides_smooth_icons() {
+        let img = std::sync::Arc::new(Pixels { w: 1, h: 1, bgra: vec![1, 2, 3, 255] });
+        let mut deduped = vec![];
+        dedup_seeded(&mut deduped, Icon { hwnd: 10, uid: 1, seeded: true, visibility: Visibility::Overflow, image: Some(img), ..Default::default() });
+        assert_eq!(deduped[0].visibility, Visibility::Overflow);
+        assert!(deduped[0].listed() && deduped[0].available(), "overflow icons remain listed and pinnable");
+        assert!(deduped.iter().all(|i| i.visibility != Visibility::AppHidden));
+    }
+    #[test]
+    fn deleted_icon_readded_without_picture_restores_last_image() {
+        let img = Pixels { w: 1, h: 1, bgra: vec![9, 8, 7, 255] };
+        let mut list = vec![];
+        let mut ledger = IconLedger::default();
+        let req = |what: u32, flags: u32, hicon: u32| {
+            let mut b = wire(what, 7, flags, "WeChat");
+            let mut put = |at: usize, v: u32| b[8 + at..][..4].copy_from_slice(&v.to_le_bytes());
+            put(4, 0x100);
+            put(20, hicon);
+            parse(&b).unwrap()
+        };
+        let add = req(ADD, NIF_MESSAGE.0 | NIF_ICON.0 | NIF_TIP.0, 7);
+        assert_eq!(go(&mut list, &add, |_| Some(img.clone()), &mut ledger, drop), Some(true));
+        assert!(list[0].listed() && list[0].image.is_some());
+        let del = req(DELETE, 0, 0);
+        assert_eq!(go(&mut list, &del, |_| None, &mut ledger, drop), Some(true));
+        assert!(list.is_empty());
+        // Re-add without a picture (no NIF_ICON): the last picture comes back.
+        let again = req(ADD, NIF_MESSAGE.0 | NIF_TIP.0, 0);
+        assert_eq!(go(&mut list, &again, |_| None, &mut ledger, drop), Some(true));
+        assert!(list[0].listed() && list[0].image.is_some());
+        assert_eq!(list[0].tip, "WeChat");
+        // A later add with hIcon = 0 keeps the restored picture too.
+        assert_eq!(go(&mut list, &del, |_| None, &mut ledger, drop), Some(true));
+        let blank = req(ADD, NIF_MESSAGE.0 | NIF_ICON.0 | NIF_TIP.0, 0);
+        assert_eq!(go(&mut list, &blank, |_| None, &mut ledger, drop), Some(true));
+        assert!(list[0].listed() && list[0].image.is_some());
+    }
+    #[test]
+    fn retired_cache_is_bounded_and_only_fills_empty_fields() {
+        let img = std::sync::Arc::new(Pixels { w: 1, h: 1, bgra: vec![1; 4] });
+        let mut cache = RetiredCache::default();
+        for i in 0..70 {
+            let icon = Icon { pin_key: format!("app:a:{i}"), image: Some(img.clone()), tip: format!("t{i}"), callback: 1, version: 4, ..Default::default() };
+            cache.remember(&icon);
+        }
+        assert_eq!(cache.entries.len(), RETIRED_MAX);
+        let mut evicted = Icon { pin_key: "app:a:0".into(), ..Default::default() };
+        assert!(!cache.restore(&mut evicted));
+        let mut kept = Icon { pin_key: "app:a:69".into(), tip: "live".into(), callback: 5, ..Default::default() };
+        assert!(cache.restore(&mut kept));
+        assert_eq!(kept.tip, "live", "non-empty live values win");
+        assert_eq!(kept.callback, 5);
+        assert!(kept.image.is_some() && kept.version == 4);
+    }
+    #[test]
+    fn icon_without_picture_requests_window_fallback() {
+        let mut list = vec![];
+        let mut ledger = IconLedger::default();
+        let mut r = parse(&wire(ADD, 7, NIF_MESSAGE.0 | NIF_ICON.0 | NIF_TIP.0, "Chat")).unwrap();
+        r.hicon = 123;
+        let a = apply(&mut list, &r, |_| None, &mut ledger, drop).unwrap();
+        assert!(a.changed);
+        assert_eq!(a.fallback, Some(FallbackIcon { pin_key: list[0].pin_key.clone(), hwnd: r.hwnd }));
+        assert!(list[0].image.is_none());
+        // A real picture means no fallback.
+        let mut list = vec![];
+        let mut ledger = IconLedger::default();
+        let a = apply(&mut list, &r, |_| Some(Pixels { w: 1, h: 1, bgra: vec![1; 4] }), &mut ledger, drop).unwrap();
+        assert_eq!(a.fallback, None);
+    }
+    #[test]
+    fn unknown_modify_with_message_and_icon_is_adopted() {
+        let mut list = vec![];
+        let mut ledger = IconLedger::default();
+        let r = parse(&wire(MODIFY, 7, NIF_MESSAGE.0 | NIF_ICON.0 | NIF_TIP.0, "Chat")).unwrap();
+        assert_eq!(go(&mut list, &r, |_| Some(Pixels { w: 1, h: 1, bgra: vec![1; 4] }), &mut ledger, drop), Some(true));
+        assert_eq!(list.len(), 1);
+        assert_eq!(list[0].tip, "Chat");
+        // Without an icon flag a lone MODIFY still cannot create an entry.
+        let mut list = vec![];
+        let r = parse(&wire(MODIFY, 7, NIF_MESSAGE.0 | NIF_TIP.0, "Chat")).unwrap();
+        assert_eq!(go(&mut list, &r, |_| None, &mut ledger, drop), None);
+        assert!(list.is_empty());
+    }
+    #[test]
+    fn guid_and_numbered_icon_with_same_uid_stay_apart() {
+        let mut list = vec![];
+        let mut ledger = IconLedger::default();
+        let mut numbered = parse(&wire(ADD, 0, NIF_TIP.0, "number")).unwrap();
+        numbered.hwnd = 0x200;
+        assert_eq!(go(&mut list, &numbered, |_| None, &mut ledger, drop), Some(true));
+        let mut b = wire(ADD, 0, NIF_GUID.0 | NIF_TIP.0, "guid");
+        let mut put = |at: usize, v: u32| b[8 + at..][..4].copy_from_slice(&v.to_le_bytes());
+        put(4, 0x200);
+        put(936, 0x1234);
+        let named = parse(&b).unwrap();
+        assert_eq!(go(&mut list, &named, |_| None, &mut ledger, drop), Some(true));
+        assert_eq!(list.len(), 2);
+        let mut modify = parse(&wire(MODIFY, 0, NIF_TIP.0, "number2")).unwrap();
+        modify.hwnd = 0x200;
+        assert_eq!(go(&mut list, &modify, |_| None, &mut ledger, drop), Some(true));
+        assert_eq!(list.iter().filter(|i| i.guid == 0 && i.tip == "number2").count(), 1);
+        assert_eq!(list.iter().filter(|i| i.guid == 0x1234 && i.tip == "guid").count(), 1);
+    }
+    #[test]
+    fn delete_by_guid_removes_seeded_icon() {
+        let mut list = vec![Icon { hwnd: 500, uid: 7, guid: 0, pin_key: "app:chat:7".into(), seeded: true, ..Default::default() }];
+        let mut b = wire(DELETE, 7, NIF_GUID.0, "");
+        let mut put = |at: usize, v: u32| b[8 + at..][..4].copy_from_slice(&v.to_le_bytes());
+        put(4, 500);
+        put(936, 0xABCD);
+        let r = parse(&b).unwrap();
+        let mut ledger = IconLedger::default();
+        assert_eq!(go(&mut list, &r, |_| None, &mut ledger, drop), Some(true));
+        assert!(list.is_empty());
+    }
+    #[test]
+    fn setversion_before_add_is_replayed() {
+        let mut list = vec![];
+        let mut ledger = IconLedger::default();
+        let mut sv = wire(SETVERSION, 3, 0, "");
+        let mut put = |at: usize, v: u32| sv[8 + at..][..4].copy_from_slice(&v.to_le_bytes());
+        put(4, 0x300);
+        put(800, 4);
+        let sv = parse(&sv).unwrap();
+        assert_eq!(go(&mut list, &sv, |_| None, &mut ledger, drop), None);
+        let mut add = wire(ADD, 3, NIF_TIP.0, "Chat");
+        let mut put = |at: usize, v: u32| add[8 + at..][..4].copy_from_slice(&v.to_le_bytes());
+        put(4, 0x300);
+        let add = parse(&add).unwrap();
+        assert_eq!(go(&mut list, &add, |_| None, &mut ledger, drop), Some(true));
+        assert_eq!(list[0].version, 4);
+    }
+    #[test]
     #[ignore = "reads live Explorer notification area toolbars"]
     fn seed_from_explorer_live() {
         let icons = read_explorer_icons();
         println!("Seeded {} icons from Explorer:", icons.len());
         for i in &icons {
-            println!("  pin_key={} hwnd=0x{:X} uid={} hidden={} img={} tip={:?}", i.pin_key, i.hwnd, i.uid, i.hidden, i.image.is_some(), i.tip);
+            println!("  pin_key={} hwnd=0x{:X} uid={} visibility={:?} img={} tip={:?}", i.pin_key, i.hwnd, i.uid, i.visibility, i.image.is_some(), i.tip);
         }
         assert!(!icons.is_empty());
     }
